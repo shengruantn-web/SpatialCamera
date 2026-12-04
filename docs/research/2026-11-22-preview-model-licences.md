@@ -185,6 +185,20 @@ This follows ADR-0008 and plan item S11.
    - Seeding acceptance thresholds.
    - A deny-list check for NC model IDs.
 
+**What S11 built (2026-12-04).** S11 shipped the Mac row of §3.3 and nothing more. The protocol matches item 1, except that `metrics.preview_seconds` is not sent. The flag matches item 2, except that `--preview-frames` defaults to 40: at 24 frames, alignment failed on the test set. The S11 run log has the details. In item 3:
+
+- Built:
+  - frames are evenly spaced, without the blur filter
+  - poses come from **pycolmap** at 768 px, not from a pose model
+  - Brush trains at 512 px, then the output is converted to SPZ and uploaded
+- Not built:
+  - MapAnything or VGGT
+  - pose seeding
+  - the NC deny-list and `THIRD_PARTY_LICENSES` entries, which are not needed because no model weights ship
+  - a CUDA or gsplat preview
+
+See the ADR-0008 amendment and spec §7.12.
+
 ### 3.3 Hardware needed to validate
 
 | Path | Minimum | Comfortable | Notes |

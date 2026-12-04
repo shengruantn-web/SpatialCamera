@@ -152,6 +152,10 @@ test('polling stops at terminal states and ignores heartbeat-only changes', () =
   assert.notEqual(client.pollSignature([capture('training')], false), base, 'processor connectivity is shown, so it counts');
   const uploading = client.pollSignature([capture('uploading', { source_kind: 'video', video_uploaded: 0 })], true);
   assert.notEqual(client.pollSignature([capture('uploading', { source_kind: 'video', video_uploaded: 1 })], true), uploading, 'S10: a finished video upload moves its panel to submit-only');
+  // S11 (ADR-0008): `previewing` keeps polling, and a preview arriving is a change the viewer shows.
+  assert.equal(client.hasActiveCapture([capture('previewing')]), true);
+  const previewing = client.pollSignature([capture('previewing', { previewing_at: 5 })], true);
+  assert.notEqual(client.pollSignature([capture('previewing', { previewing_at: 5, preview_bytes: 900 })], true), previewing, 'S11: a preview arrived');
 });
 
 /** Fake timers and a poll whose responses the test releases one at a time. */

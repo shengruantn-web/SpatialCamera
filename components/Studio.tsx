@@ -4,7 +4,7 @@
 import { type FormEvent /* S7 */, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, ArrowRight, Plus, Scan, Images, X, Check, ChevronRight, CircleHelp, Box, LoaderCircle, Cloud, LockKeyhole, RotateCcw, Download, Camera, Footprints, Sun, Layers, AlertCircle, Pencil, Trash2 /* S7 */ } from "lucide-react";
 import SplatViewer, { type SceneSource } from "./SplatViewer";
-import { type Capture, stages, statusLabels } from "../lib/types";
+import { type Capture, processingStatuses, stagesFor, statusLabels } from "../lib/types";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_TOTAL_BYTES, MIN_IMAGES, MAX_NAME_LENGTH, validateName /* S7 */ } from "../lib/validation";
 import { createPoller, hasActiveCapture, latestOnly, pollSignature, putWithRetry, runPool, UPLOAD_CONCURRENCY } from "../lib/client";
 import PrepWarnings from "./PrepWarnings"; // S6 capture prep
@@ -100,13 +100,24 @@ export default function Studio() {
   const readyId = active?.id;
   const readyAt = active?.ready_at;
   const hasSpz = !!active?.spz_bytes;
+  // S11 (ADR-0008): while the attempt is processing, its fast preview (if any) stands in for the scene.
+  // Keyed on a string, not on the stage: moving from previewing to aligning, training or exporting must not
+  // hand the viewer a new source, or it would re-download the same preview and reset the camera.
+  const previewBytes = active?.preview_bytes;
+  const previewingAt = active?.previewing_at;
+  const previewVersion = useMemo(() => previewBytes && activeStatus && processingStatuses.includes(activeStatus)
+    ? `${previewingAt ?? 0}-${previewBytes}` : null, [previewBytes, previewingAt, activeStatus]);
+  const isReady = activeStatus === "ready";
   // The scene route serves the compact SPZ when the worker delivered one (else the PLY); `v` names the
   // published version, so the browser may cache it as immutable. If an SPZ will not decode, the viewer
   // falls back to the PLY archive.
-  const displaySource = useMemo<SceneSource>(() => activeStatus === "ready" ? {
+  const displaySource = useMemo<SceneSource>(() => isReady ? {
     name: activeName!, url: `/api/captures/${readyId}/scene?v=${readyAt}`,
     fallbackUrl: hasSpz ? `/api/captures/${readyId}/result.ply` : undefined,
-  } : source, [readyId, readyAt, activeStatus, activeName, hasSpz, source]);
+  } : previewVersion ? {
+    name: activeName!, url: `/api/captures/${readyId}/preview?v=${previewVersion}`, preview: true,
+    caption: "Quick preview · a rough draft while the full scene is built",
+  } : source, [readyId, readyAt, isReady, activeName, hasSpz, previewVersion, source]);
   useEffect(() => {
     const prevent = (e: BeforeUnloadEvent) => { e.preventDefault(); };
     if (busy) window.addEventListener("beforeunload", prevent);
@@ -222,7 +233,7 @@ export default function Studio() {
     if (manage.kind === "rename") { manageInput.current?.focus(); manageInput.current?.select(); }
     else manageCancel.current?.focus(); // the safe choice is the default one
   }, [manage]);
-  const lockReason = (c: Capture) => ["aligning", "training", "exporting"].includes(c.status) ? "Available once processing finishes"
+  const lockReason = (c: Capture) => processingStatuses.includes(c.status) ? "Available once processing finishes"
     : busy && c.id === activeId ? "Available once the upload finishes" : "";
   function openManage(kind: "rename" | "delete", capture: Capture, trigger: HTMLElement) {
     if (lockReason(capture)) return;
@@ -303,8 +314,8 @@ export default function Studio() {
           {processing ? <div className="job-panel">
             <div className={`job-symbol ${active.status === "ready" ? "success" : ""}`}>{active.status === "ready" ? <Check size={28} /> : active.status === "failed" ? <AlertCircle size={28} /> : <Layers size={28} />}</div>
             <h3>{active.name}</h3><p>{sourceLabel(active)} · {statusLabels[active.status]}</p>
-            {active.status === "failed" ? <div className="notice error">{active.error}</div> : <ol className="stage-list">{stages.map((stage, i) => {
-              const current = stages.indexOf(active.status as typeof stages[number]);
+            {active.status === "failed" ? <div className="notice error">{active.error}</div> : <ol className="stage-list">{stagesFor(active).map((stage, i, stages) => {
+              const current = stages.indexOf(active.status);
               return <li key={stage} className={i < current ? "complete" : i === current ? "current" : ""}><span>{i < current || active.status === "ready" ? <Check size={12} /> : i + 1}</span><div>{statusLabels[stage]}{stage === "queued" && current === 0 && <small>{processor ? "Your capture is in the queue." : "Photos saved. Processing begins when a GPU worker connects."}</small>}</div></li>;
             })}</ol>}
             {error && <div className="notice error" role="alert">{error}</div>}

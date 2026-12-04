@@ -124,6 +124,8 @@ npm run worker:mac           # terminal 2: claims captures; keeps the Mac awake 
 
 Video captures also need ffmpeg: `brew install ffmpeg`.
 
+**Quick preview (optional, S11).** `npm run worker:mac -- --preview fast` makes a rough splat first, from 40 evenly spaced photos (`--preview-frames`, 12–100) aligned at 768 px and trained for 1500 Brush steps. The Studio shows it, labelled "Quick preview", until the full scene is ready. On the 64-photo South Building set it took about 2 minutes on a busy M1 Pro, and it delays the full scene by about as long. A failed preview is skipped and the full build continues. It uses no model weights (ADR-0008, amended). The Nerfstudio backend has no preview yet.
+
 Setup verifies the Brush download and an existing `.local/bin/brush_app` against pinned SHA-256 checksums, and reinstalls on mismatch. It keeps `.dev.vars` at mode 0600. Alignment (`gpu-worker/mac_pipeline.py`) applies EXIF orientation, skips files it cannot read, matches exhaustively up to 100 photos (sequentially above that, retrying exhaustively below 90% registration for sets of up to 300 photos), and rotates the model so up is +Z for the viewer. COLMAP uses every core; set `SPATIAL_COLMAP_THREADS` to limit it. On an idle M1 Pro (16 GB), 64 photos take about 6 minutes to align and 17 minutes to train 7000 steps; a busy machine can take several times longer (see `docs/plan/runs/`). The worker automatically holds `caffeinate -i -w <worker pid>` throughout each job, including downloads and uploads, and terminates/reaps it when the job ends or the worker stops. This replaces the manual `caffeinate -i` wrapper; idle workers may sleep. If caffeinate cannot start, the worker logs once and continues. Forced sleep can still suspend heartbeats: more than 10 minutes asleep expires the lease. Brush runs in the job’s temporary directory, so its `target/` autotune cache is removed with the job. The startup pycolmap availability check does not import it; only the alignment subprocess imports pycolmap, preserving the worker’s signal handlers.
 
 Private hosting may require gateway authentication in addition to the worker token. Configure your host's supported service access; optional JSON `SPATIAL_GATEWAY_HEADERS` are added to worker requests. A worker token does **not** bypass Sites sign-in. Do not make the site public to work around this. A Linux GPU and a working authenticated connection are required to validate actual reconstruction end to end.
@@ -134,10 +136,11 @@ All endpoints require `Authorization: Bearer <WORKER_TOKEN>`. After claiming, se
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null |
+| POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null. Body `{ "preview": true }` claims into `previewing` |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | GET | `/api/worker/:id/video` | Video captures (`source_kind: "video"`, `images: []`): download the source video |
-| PATCH | `/api/worker/:id/status` | Heartbeat/stage: aligning → training → exporting, or failed. Optional `metrics: { alignment_ratio }` (0–1) |
+| PATCH | `/api/worker/:id/status` | Heartbeat/stage: (previewing →) aligning → training → exporting, or failed. Optional `metrics: { alignment_ratio }` (0–1) |
+| PUT | `/api/worker/:id/preview.spz` | Only while `previewing`: upload the attempt's quick preview (SPZ). Shown to the owner until the result publishes, then deleted; never shared |
 | PUT | `/api/worker/:id/result.spz` | Optional, before `result`: upload the SPZ conversion. Stored with the attempt, published by the PLY PUT |
 | PUT | `/api/worker/:id/result` | Upload a Gaussian PLY; completes the job (and publishes the attempt's SPZ). Safe to retry: a repeat from the lease that completed the job returns 200 |
 

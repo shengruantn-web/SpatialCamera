@@ -29,6 +29,8 @@ export const captures = sqliteTable("captures", {
   aligningAt: integer("aligning_at"),
   trainingAt: integer("training_at"),
   exportingAt: integer("exporting_at"),
+  // S11 (ADR-0008): set when a worker that asked for a preview claims the capture (`previewing` stage).
+  previewingAt: integer("previewing_at"),
   readyAt: integer("ready_at"),
   failedAt: integer("failed_at"),
   // Fraction of frames registered by alignment (0..1), reported by the worker.
@@ -48,6 +50,11 @@ export const captures = sqliteTable("captures", {
   videoUploaded: integer("video_uploaded").notNull().default(0),
   // Owner opt-in: 1 keeps the source video after the splat is published.
   keepVideo: integer("keep_video").notNull().default(0),
+  // S11 (ADR-0008): the current attempt's fast preview (`{id}/attempts/{leaseHash}/preview.{nonce}.spz`),
+  // recorded by the preview PUT while `previewing` and served to the owner, labelled "Preview", until the
+  // attempt publishes or fails (both clear it; attempt GC then deletes the object). Never shared.
+  previewKey: text("preview_key"),
+  previewBytes: integer("preview_bytes"),
 }, (t) => [
   index("captures_owner_created_idx").on(t.owner, t.createdAt),
   index("captures_status_created_idx").on(t.status, t.createdAt),

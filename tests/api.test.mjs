@@ -240,7 +240,7 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     const bucket = await fresh.getR2Bucket('BUCKET');
     await bucket.put('legacy/result.ply', splat(7));
     await bucket.put('legacy/images/img', png);
-    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */]);
+    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */]);
     assert.deepEqual(await applyMigrations(db), []);
     const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'").all()).results.map(r => r.name).sort();
     assert.deepEqual(indexes, ['captures_gc_pending_idx', 'captures_owner_created_idx', 'captures_status_created_idx', 'captures_status_updated_idx', 'images_capture_uploaded_idx', 'shares_capture_created_idx', 'shares_token_hash_idx' /* S8 */]);
@@ -250,6 +250,9 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     // S10: legacy captures read as photo captures through the column default, not an UPDATE.
     const source = await db.prepare("SELECT source_kind,video_key,video_upload_id,video_uploaded,keep_video FROM captures WHERE id='legacy'").first();
     assert.deepEqual({ ...source }, { source_kind: 'photos', video_key: null, video_upload_id: null, video_uploaded: 0, keep_video: 0 });
+    // S11: legacy captures have no preview.
+    const preview = await db.prepare("SELECT previewing_at,preview_key,preview_bytes FROM captures WHERE id='legacy'").first();
+    assert.deepEqual({ ...preview }, { previewing_at: null, preview_key: null, preview_bytes: null });
     const get = (path, method = 'GET') => fresh.dispatchFetch(`http://localhost/api/${path}`, { method, headers: { 'oai-authenticated-user-email': owner } });
     const detail = await (await get('captures/legacy')).json();
     assert.equal(detail.capture.uploaded_count, 1, 'past uploading, uploaded_count reads as image_count');
@@ -907,4 +910,107 @@ test('one collection run stays within its subrequest budget and the next run car
   assert.equal(await remaining(), 0);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM captures WHERE id LIKE 'gc-bulk-%' AND gc_pending>0").first()).n, 0);
   await db.prepare("DELETE FROM captures WHERE id LIKE 'gc-bulk-%'").run();
+});
+
+// ---- S11: fast preview tier (ADR-0008, spec §7.12) --------------------------------------------
+async function previewClaimed() {
+  const capture = await uploadedCapture();
+  assert.equal((await request(`captures/${capture.id}/submit`, 'POST')).status, 200);
+  const { job } = await (await worker('claim', 'POST', { preview: true })).json();
+  assert.equal(job?.id, capture.id);
+  assert.equal(job.status, 'previewing');
+  return { capture, job };
+}
+const view = async id => (await (await request(`captures/${id}`)).json()).capture;
+const previewKeys = async id => (await listKeys(`${id}/`)).filter(k => /\/preview\.[0-9a-f-]{36}\.spz$/.test(k));
+
+test('a preview is stored while previewing, served to the owner only, and dropped when the scene publishes', async () => {
+  const { capture, job } = await previewClaimed();
+  const started = await view(capture.id);
+  assert.equal(started.status, 'previewing');
+  assert.ok(started.previewing_at > 0);
+  assert.equal(started.aligning_at, null);
+  assert.equal(started.preview_bytes, null);
+  assert.equal((await request(`captures/${capture.id}/preview`)).status, 404, 'no preview yet');
+  // Rename/delete wait while a worker holds the capture, previewing included.
+  assert.equal((await request(`captures/${capture.id}`, 'DELETE')).status, 409);
+
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', Buffer.from('not an spz at all'), job.lease)).status, 400);
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', spzFixture(200), 'other-lease')).status, 409);
+  const first = spzFixture(300, { seed: 1 });
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', first, job.lease)).status, 200);
+  const replacement = spzFixture(400, { seed: 2 });
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', replacement, job.lease)).status, 200);
+  assert.equal((await previewKeys(capture.id)).length, 1, 'a replaced preview is deleted');
+  assert.equal((await view(capture.id)).preview_bytes, replacement.length);
+
+  const served = await request(`captures/${capture.id}/preview?v=1`);
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get('content-type'), 'application/x-spz');
+  assert.equal(served.headers.get('x-splat-format'), 'spz');
+  assert.equal(served.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await served.arrayBuffer()), replacement);
+  assert.equal((await request(`captures/${capture.id}/preview`, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid' })).status, 404);
+
+  // One step at a time: previewing → aligning (stamped), never straight to training.
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'training' }, job.lease)).status, 400);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'aligning' }, job.lease)).status, 200);
+  const aligning = await view(capture.id);
+  assert.ok(aligning.aligning_at >= aligning.previewing_at);
+  assert.equal(aligning.preview_bytes, replacement.length, 'the preview stays visible while the full scene builds');
+  assert.equal((await request(`captures/${capture.id}/preview`)).status, 200);
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', spzFixture(200), job.lease)).status, 409, 'only while previewing');
+  assert.equal((await view(capture.id)).status, 'aligning', 'a late preview does not end the attempt');
+  assert.equal((await previewKeys(capture.id)).length, 1);
+
+  await toExporting(job);
+  assert.equal((await worker(`${job.id}/result`, 'PUT', splat(5), job.lease)).status, 200);
+  const ready = await view(capture.id);
+  assert.deepEqual([ready.status, ready.preview_bytes], ['ready', null]);
+  assert.equal((await request(`captures/${capture.id}/preview`)).status, 404);
+  await settle();
+  assert.deepEqual(await previewKeys(capture.id), [], 'attempt GC removes the superseded preview');
+  const row = await (await mf.getD1Database('DB')).prepare('SELECT preview_key FROM captures WHERE id=?').bind(capture.id).first();
+  assert.equal(row.preview_key, null);
+});
+
+test('workers that do not ask for a preview start aligning and cannot store one', async () => {
+  const { capture, job } = await queuedAndClaimed();
+  assert.equal(job.status, 'aligning');
+  const started = await view(capture.id);
+  assert.deepEqual([started.status, started.previewing_at], ['aligning', null]);
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', spzFixture(200), job.lease)).status, 409);
+  assert.deepEqual(await previewKeys(capture.id), []);
+  await toExporting(job);
+  assert.equal((await worker(`${job.id}/result`, 'PUT', splat(6), job.lease)).status, 200);
+});
+
+test('a failed or expired previewing attempt drops its preview, and a retry starts clean', async () => {
+  const db = await mf.getD1Database('DB');
+  const { capture, job } = await previewClaimed();
+  assert.equal((await worker(`${job.id}/preview.spz`, 'PUT', spzFixture(200), job.lease)).status, 200);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'failed', error: 'Out of memory.' }, job.lease)).status, 200);
+  const failed = await view(capture.id);
+  assert.deepEqual([failed.status, failed.preview_bytes], ['failed', null]);
+  assert.equal((await request(`captures/${capture.id}/preview`)).status, 404);
+  assert.equal((await db.prepare('SELECT preview_key FROM captures WHERE id=?').bind(capture.id).first()).preview_key, null);
+
+  // The retry resets the stage times, previewing included, and may claim without a preview.
+  assert.equal((await request(`captures/${capture.id}/submit`, 'POST')).status, 200);
+  assert.equal((await view(capture.id)).previewing_at, null);
+  const { job: second } = await (await worker('claim', 'POST', { preview: true })).json();
+  assert.equal(second.id, capture.id);
+  assert.equal((await worker(`${second.id}/preview.spz`, 'PUT', spzFixture(250), second.lease)).status, 200);
+  // A previewing attempt that stops responding is swept like any other stage.
+  await db.prepare('UPDATE captures SET updated_at=? WHERE id=?').bind(Date.now() - 11 * 60_000, capture.id).run();
+  await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+  await settle();
+  const swept = await view(capture.id);
+  assert.equal(swept.status, 'failed');
+  assert.match(swept.error, /stopped responding/);
+  assert.equal(swept.preview_bytes, null);
+  assert.equal((await db.prepare('SELECT preview_key,lease FROM captures WHERE id=?').bind(capture.id).first()).preview_key, null);
+  assert.equal((await worker(`${second.id}/preview.spz`, 'PUT', spzFixture(200), second.lease)).status, 409);
+  await gcRun();
+  assert.deepEqual(await previewKeys(capture.id), [], 'GC removes previews of failed attempts');
 });

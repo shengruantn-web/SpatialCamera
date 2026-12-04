@@ -5,8 +5,8 @@ import type { SplatMesh } from "@sparkjsdev/spark";
 import type { WebGLRenderer } from "three";
 import { attemptController, describeFailure, DownloadError, EngineError, openScene, sceneOutcome, type Download } from "../lib/scene";
 /** `fallbackUrl`: loaded instead when `url` downloads but cannot be decoded (the PLY behind an SPZ). */
-/** `caption` (S8): the line under the name; defaults to "Your captured world". */
-export type SceneSource = { url?: string; fallbackUrl?: string; file?: File; name: string; sample?: boolean; caption?: string };
+/** `caption` (S8): the line under the name; defaults to "Your captured world". `preview` (S11): a rough draft. */
+export type SceneSource = { url?: string; fallbackUrl?: string; file?: File; name: string; sample?: boolean; caption?: string; preview?: boolean };
 
 type EngineEvents = { onLost: () => void; onRestored: () => void };
 /**
@@ -226,7 +226,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     : state.total ? `Downloading your scene, ${Math.floor(state.loaded / state.total * 4) * 25}%` : "Downloading your scene";
   const blocked = state.loading || !!state.error || lost;
   return <div className="viewer" ref={frame}>
-    <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : "GAUSSIAN SPLAT"}</span></div>
+    <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
     <div className="viewer-canvas" ref={container} />
     <div className="crosshair tl" /><div className="crosshair tr" /><div className="crosshair bl" /><div className="crosshair br" />
     {lost ? <div className="viewer-message error" role="alert"><AlertCircle size={25} aria-hidden="true" /><span>The 3D view stopped because the graphics context was lost (the GPU was reset or the browser reclaimed it).</span><button type="button" onClick={reload}>Reload scene</button></div>

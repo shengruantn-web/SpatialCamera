@@ -16,9 +16,12 @@ type Job = {
   // S10 (ADR-0009)
   source_kind: "photos" | "video"; video_key: string | null; video_upload_id: string | null; video_bytes: number | null;
   video_mime: string | null; video_uploaded: number; keep_video: number;
+  preview_key: string | null; preview_bytes: number | null; // S11 (ADR-0008)
 };
 type ImageRow = { id: string; name: string; bytes: number; mime: string; uploaded: number; object_key: string | null };
-const active = ["aligning", "training", "exporting"];
+// S11 (ADR-0008): `previewing` comes first, and only for a worker that asked for it at claim.
+const active = ["previewing", "aligning", "training", "exporting"];
+const ACTIVE_SQL = active.map(status => `'${status}'`).join(",");
 /** A job whose `updated_at` is older than this in an active state has lost its lease (spec §1). */
 export const LEASE_TTL_MS = 10 * 60_000;
 // Transient upload/storage failures are 503 so clients retry; 400 means the payload itself is wrong.
@@ -27,7 +30,8 @@ const STALE_ERROR = "The processor stopped responding. Retry this capture when i
 // Everything the owner may see. Never includes lease, result_key or R2 object keys.
 const publicFields = ["id", "name", "status", "created_at", "updated_at", "image_count", "uploaded_count", "error", "result_bytes",
   "spz_bytes", "queued_at", "aligning_at", "training_at", "exporting_at", "ready_at", "failed_at", "alignment_ratio",
-  "source_kind", "video_bytes", "video_uploaded", "keep_video", "video_stored"] as const; // S10
+  "source_kind", "video_bytes", "video_uploaded", "keep_video", "video_stored", // S10
+  "previewing_at", "preview_bytes"] as const; // S11
 // S10: `video_stored` is derived, so the video's R2 key never leaves the server.
 const VIDEO_STORED = "(video_key IS NOT NULL AND video_uploaded=1)";
 const publicColumns = publicFields.map(field => field === "video_stored" ? `${VIDEO_STORED} AS video_stored` : field).join(",");
@@ -35,15 +39,22 @@ const publicColumns = publicFields.map(field => field === "video_stored" ? `${VI
 // `image_count`. Reading it that way keeps rows created before the counter existed correct without a
 // data backfill; while `uploading`, every image PUT recounts it (§7.2).
 // `spz_bytes` is recorded by the attempt's SPZ PUT while it is still exporting, but describes a scene only
-// once that attempt publishes, so it reads as null before `ready`.
+// once that attempt publishes, so it reads as null before `ready`. S11: `preview_bytes` is the reverse: it
+// describes the preview the owner may load, which exists only while the attempt is still processing.
 const toPublic = (row: Record<string, unknown>) => Object.fromEntries(publicFields.map(field =>
   [field, (field === "uploaded_count" && row.status !== "uploading" ? row.image_count
     : field === "spz_bytes" && row.status !== "ready" ? null
+    : field === "preview_bytes" && !active.includes(String(row.status)) ? null
     : field === "video_stored" && !("video_stored" in row) ? Number(row.video_key != null && row.video_uploaded === 1) : row[field]) ?? null]));
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 class ApiError extends Error { constructor(message: string, public status = 400) { super(message); } }
 function fail(message: string, status = 400): never { throw new ApiError(message, status); }
 
+/**
+ * What an attempt recorded but did not publish, cleared whenever it stops (fails, expires) or a new attempt
+ * claims: its SPZ, and S11 its preview. Attempt GC deletes the objects once nothing references them.
+ */
+const UNPUBLISHED_CLEARED = "spz_key=NULL,spz_bytes=NULL,preview_key=NULL,preview_bytes=NULL";
 const isStale = (row: { status?: unknown; updated_at?: unknown }, now: number) =>
   active.includes(String(row.status)) && Number(row.updated_at) < now - LEASE_TTL_MS;
 /**
@@ -53,7 +64,7 @@ const isStale = (row: { status?: unknown; updated_at?: unknown }, now: number) =
  */
 export async function sweepStaleLeases(db: D1Database, now = Date.now()) {
   const [expired] = await db.batch([
-    db.prepare("UPDATE captures SET status='failed',error=?,lease=NULL,spz_key=NULL,spz_bytes=NULL,failed_at=?,updated_at=? WHERE status IN ('aligning','training','exporting') AND updated_at < ?")
+    db.prepare(`UPDATE captures SET status='failed',error=?,lease=NULL,${UNPUBLISHED_CLEARED},failed_at=?,updated_at=? WHERE status IN (${ACTIVE_SQL}) AND updated_at < ?`)
       .bind(STALE_ERROR, now, now, now - LEASE_TTL_MS),
     // I1 repair: before S2 a worker-reported `failed` kept its lease (`ready` always cleared it).
     // Clears those rows in bounded batches over the status index instead of a migration backfill.
@@ -63,7 +74,7 @@ export async function sweepStaleLeases(db: D1Database, now = Date.now()) {
 }
 /** Same as the sweep, for one capture already read and found stale (keeps reads write-free otherwise). */
 async function expireCapture(db: D1Database, id: string, now: number) {
-  await db.prepare("UPDATE captures SET status='failed',error=?,lease=NULL,spz_key=NULL,spz_bytes=NULL,failed_at=?,updated_at=? WHERE id=? AND status IN ('aligning','training','exporting') AND updated_at < ?")
+  await db.prepare(`UPDATE captures SET status='failed',error=?,lease=NULL,${UNPUBLISHED_CLEARED},failed_at=?,updated_at=? WHERE id=? AND status IN (${ACTIVE_SQL}) AND updated_at < ?`)
     .bind(STALE_ERROR, now, now, id, now - LEASE_TTL_MS).run();
 }
 export async function handleScheduled(env: Pick<ApiEnv, "DB" | "BUCKET">) {
@@ -656,8 +667,13 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // Expire dead attempts first so their captures can be resubmitted.
         await sweepStaleLeases(env.DB, now);
         const lease = crypto.randomUUID();
-        const job = await env.DB.prepare("UPDATE captures SET status='aligning',lease=?,spz_key=NULL,spz_bytes=NULL,gc_pending=1,aligning_at=?,updated_at=? WHERE id=(SELECT id FROM captures WHERE status='queued' ORDER BY created_at LIMIT 1) AND status='queued' RETURNING id,image_count,source_kind,video_bytes,video_mime")
-          .bind(lease, now, now).first<{ id: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }>();
+        // S11 (ADR-0008): a worker that sends `{ preview: true }` starts in `previewing`; any other body
+        // (older workers send `{}`) starts in `aligning` as before. The response names the stage.
+        const asked = await request.json().catch(() => null) as { preview?: unknown } | null;
+        const stage = asked && typeof asked === "object" && asked.preview === true ? "previewing" : "aligning";
+        // `stage` is one of the two literals above, so naming its column is safe.
+        const job = await env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=? WHERE id=(SELECT id FROM captures WHERE status='queued' ORDER BY created_at LIMIT 1) AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime`)
+          .bind(lease, now, now).first<{ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }>();
         if (!job) return json({ job: null });
         const { video_bytes: bytes, video_mime: mime, ...claimed } = job;
         // S10: a video job has no images; the worker downloads `worker/{id}/video` and extracts frames.
@@ -669,7 +685,8 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       const lease = request.headers.get("x-job-lease") ?? "";
       // `result.spz` stores and records the attempt's SPZ without publishing; `result` stores the PLY and
       // publishes the attempt in one conditional UPDATE. Workers that predate SPZ only ever send `result`.
-      const isResultPut = (path[3] === "result" || path[3] === "result.spz") && request.method === "PUT";
+      // S11: `preview.spz` stores and records the attempt's preview while it is `previewing`.
+      const isResultPut = ["result", "result.spz", "preview.spz"].includes(path[3]) && request.method === "PUT";
       const attemptDir = isResultPut && job && lease ? await attemptDirFor(job.id, lease) : null;
       // Idempotent finalisation: the attempt that published may repeat its PUTs (e.g. the response was
       // lost) and gets 200 without writing anything. Recognised by its published key's attempt directory,
@@ -714,10 +731,33 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // Stamp the stage's entry time only on a real transition, not on a same-stage heartbeat.
         // Column names come from the fixed whitelist above (active stages + failed).
         const stamp = next !== job.status ? `,${next}_at=?` : "";
-        const clearLease = next === "failed" ? ",lease=NULL,spz_key=NULL,spz_bytes=NULL" : "";
+        const clearLease = next === "failed" ? `,lease=NULL,${UNPUBLISHED_CLEARED}` : "";
         const result = await env.DB.prepare(`UPDATE captures SET status=?,error=?,updated_at=MAX(updated_at,?),alignment_ratio=COALESCE(?,alignment_ratio)${stamp}${clearLease} WHERE id=? AND lease=? AND status=? AND updated_at>=?`)
           .bind(next, error, at, alignmentRatio, ...(stamp ? [at] : []), job.id, job.lease, job.status, at - LEASE_TTL_MS).run();
         if (!result.meta.changes) fail("Job changed while updating.", 409);
+        return json({ ok: true });
+      }
+      // S11 (ADR-0008, spec §7.12): the attempt's fast preview, a validated SPZ under the attempt's directory.
+      // Recorded only while this lease is live and still `previewing`, so a preview never outlives the stage
+      // that may produce it into a later one; the owner may load it until the attempt publishes or fails.
+      if (attemptDir && path[3] === "preview.spz") {
+        if (job.status !== "previewing") fail("The capture is no longer previewing.", 409);
+        const previewKey = `${attemptDir}/preview.${crypto.randomUUID()}.spz`;
+        const bytes = await storeSplat(request, env.BUCKET, previewKey, SPZ, deadline);
+        const done = Date.now();
+        const [previous, recorded] = await committing(env.BUCKET, previewKey, () => env.DB.batch([
+          env.DB.prepare("SELECT preview_key FROM captures WHERE id=?").bind(job.id),
+          env.DB.prepare("UPDATE captures SET preview_key=?,preview_bytes=? WHERE id=? AND lease=? AND status='previewing' AND updated_at>=?")
+            .bind(previewKey, bytes, job.id, lease, done - LEASE_TTL_MS),
+        ]));
+        if (!recorded.meta.changes) {
+          // Never referenced, so ours alone to delete. The attempt itself may still be live in a later stage.
+          await env.BUCKET.delete(previewKey).catch(error => console.error("Could not delete unrecorded preview", previewKey, error));
+          await expireCapture(env.DB, job.id, done);
+          fail("The capture is no longer previewing.", 409);
+        }
+        const replaced = (previous.results[0] as { preview_key: string | null } | undefined)?.preview_key;
+        if (replaced && replaced !== previewKey) await env.BUCKET.delete(replaced).catch(error => console.error("Could not delete replaced preview", replaced, error));
         return json({ ok: true });
       }
       if (attemptDir) {
@@ -763,7 +803,8 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // The SPZ this attempt recorded (claim cleared any earlier one) publishes in the same statement,
         // so a capture is never ready with one format of one attempt and the other of another.
         const done = Date.now();
-        const result = await committing(env.BUCKET, key, () => env.DB.prepare("UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
+        // S11: the finished scene supersedes the preview; attempt GC (just below) deletes its object.
+        const result = await committing(env.BUCKET, key, () => env.DB.prepare("UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL,preview_key=NULL,preview_bytes=NULL WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
           .bind(key, bytes, done, done, job.id, lease, done - LEASE_TTL_MS).run()); // S7: committing()
         if (!result.meta.changes) return await unpublished(key, done);
         // Earlier attempts' leftovers go now; anything this misses stays marked for the cron (C3).
@@ -889,7 +930,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       if (!["uploading", "failed"].includes(job.status)) return json({ status: job.status });
       // One conditional statement keeps I2 atomic. Per-attempt metrics reset so they describe this run.
       // S10: a video capture is complete once its multipart upload completed (and its video still exists).
-      const result = await env.DB.prepare("UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,updated_at=? WHERE id=? AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)")
+      const result = await env.DB.prepare("UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?,previewing_at=NULL,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,updated_at=? WHERE id=? AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)")
         .bind(now, now, id).run();
       if (!result.meta.changes) {
         const current = await loadOwned();
@@ -897,6 +938,11 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         fail(job.source_kind === "video" ? "Upload the video before starting reconstruction." : "Upload all photos before starting reconstruction.", 409);
       }
       return json({ status: "queued" });
+    }
+    // S11 (ADR-0008): the attempt's fast preview, while it is still processing. Shares never serve it.
+    if (path[3] === "preview" && path.length === 4 && request.method === "GET") {
+      if (!active.includes(job.status) || !job.preview_key) fail("No preview is available.", 404);
+      return objectResponse(env, job.preview_key, "application/x-spz", undefined, { "X-Splat-Format": "spz" });
     }
     // The PLY archive (the full-precision result) and download.
     if (path[3] === "result.ply" && request.method === "GET") {

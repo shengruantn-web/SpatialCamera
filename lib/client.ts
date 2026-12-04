@@ -1,4 +1,4 @@
-import type { Capture, CaptureStatus } from "./types";
+import { type Capture, type CaptureStatus, processingStatuses } from "./types";
 
 /** Photos uploaded at once. Enough to hide per-request latency without starving a slow uplink. */
 export const UPLOAD_CONCURRENCY = 4;
@@ -80,7 +80,7 @@ export const POLL_MAX_MS = 20000;
 /** With nothing in flight, state is still re-read this often while visible (e.g. the processor indicator). */
 export const IDLE_REFRESH_MS = 60_000;
 export const nextPollDelay = (previous: number, changed: boolean) => changed ? POLL_MIN_MS : Math.min(Math.round(previous * 1.6), POLL_MAX_MS);
-const inFlight: ReadonlySet<CaptureStatus> = new Set(["queued", "aligning", "training", "exporting"]);
+const inFlight: ReadonlySet<CaptureStatus> = new Set(["queued", ...processingStatuses]);
 /** Whether any capture can still change without the user doing something (terminal states stop polling). */
 export const hasActiveCapture = (captures: readonly Capture[]) => captures.some(capture => inFlight.has(capture.status));
 /**
@@ -88,7 +88,7 @@ export const hasActiveCapture = (captures: readonly Capture[]) => captures.some(
  * every few seconds and would otherwise keep polling at the fastest rate for a whole training run.
  */
 export const pollSignature = (captures: readonly Capture[], processor: boolean) => JSON.stringify([processor, captures.map(c =>
-  [c.id, c.name, c.status, c.uploaded_count, c.image_count, c.error, c.alignment_ratio ?? null, c.ready_at ?? null, c.failed_at ?? null, c.spz_bytes ?? null, c.result_bytes ?? null, c.video_uploaded ?? null])]); // S10: a finished video upload moves its panel to submit-only
+  [c.id, c.name, c.status, c.uploaded_count, c.image_count, c.error, c.alignment_ratio ?? null, c.ready_at ?? null, c.failed_at ?? null, c.spz_bytes ?? null, c.result_bytes ?? null, c.video_uploaded ?? null, c.previewing_at ?? null, c.preview_bytes ?? null])]); // S10: a finished video upload moves its panel to submit-only; S11: a preview arriving
 
 /**
  * Orders overlapping requests for the same state: `begin()` numbers a request as it starts, and

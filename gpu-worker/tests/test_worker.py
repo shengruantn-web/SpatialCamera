@@ -1314,5 +1314,212 @@ class VideoJobTests(unittest.TestCase):
         self.assertIn("No queued captures.", self.output.getvalue())
 
 
+class PreviewTests(unittest.TestCase):
+    """S11 (ADR-0008): an optional, best-effort `previewing` stage before the full Brush pipeline."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.client = worker.Worker("http://localhost", "t" * 32, 7000, backend="brush",
+                                    retry_delays=(0.01,) * 4, preview="fast", preview_frames=12,
+                                    recovery_dir=self.root / "recovered")
+        self.job = {"id": "capture", "lease": "lease", "status": "previewing", "source_kind": "photos",
+                    "images": [{"id": index, "name": f"{index}.jpg", "mime": "image/jpeg"} for index in range(30)]}
+        self.patches, self.puts, self.stages, self.preview_commands = [], [], [], []
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stack.enter_context(mock.patch.object(worker.sys, "platform", "linux"))
+        self.stack.enter_context(mock.patch.object(worker.tempfile, "mkdtemp", side_effect=self.mkdtemp))
+        self.stack.enter_context(mock.patch.object(worker, "load_spz", return_value=mock.Mock(convert=self.convert)))
+        self.stack.enter_context(mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}))
+
+    def mkdtemp(self, **kwargs):
+        job = self.root / "job"
+        job.mkdir()
+        return str(job)
+
+    @staticmethod
+    def convert(ply, spz):
+        Path(spz).write_bytes(b"spz:" + Path(ply).name.encode())
+        return {"ply_bytes": 1, "spz_bytes": 9, "points": 2, "sh_degree": 0, "seconds": 0}
+
+    def urlopen(self, request, timeout):
+        if request.method == "PATCH":
+            self.patches.append(json.loads(request.data))
+        if request.method == "PUT":
+            self.puts.append((request.full_url.rsplit("/", 1)[1], request.data.read()))
+            if request.full_url.endswith("/preview.spz"):
+                code = self.preview_put_codes.pop(0) if len(self.preview_put_codes) > 1 else self.preview_put_codes[0]
+                if code != 200:
+                    raise urllib.error.HTTPError(request.full_url, code, "rejected", {}, io.BytesIO())
+        return io.BytesIO(b"{}")
+
+    def stage(self, fail_preview=None):
+        def run(command, log_path, stage, lost, **kwargs):
+            base = log_path.parent
+            self.stages.append((stage, Path(command[1]).name, base.name, kwargs))
+            if stage == "previewing":
+                if fail_preview == "lease":
+                    lost.set()
+                    raise RuntimeError("The server connection or processing lease was lost.")
+                if fail_preview == "align":
+                    raise RuntimeError("Previewing failed. Try sharper photos with more overlap and a still subject.")
+                # Recorded, not asserted here: make_preview would swallow an AssertionError as a skipped preview.
+                self.preview_commands.append(list(command))
+                if Path(command[1]).name == "mac_pipeline.py":
+                    self.preview_frames = sorted(path.name for path in Path(command[2]).iterdir())
+                else:
+                    (base / "export/preview.ply").write_bytes(ply_bytes())
+            elif stage == "aligning":
+                self.assertFalse((base / "preview").exists(), "the preview's files are gone before alignment")
+                self.assertEqual(len(list((base / "photos").iterdir())), 30)
+                (base / "dataset").mkdir()
+                (base / "dataset/alignment.json").write_text(json.dumps({"registered": 27}))
+            else:
+                (base / "export/result.ply").write_bytes(ply_bytes())
+        return run
+
+    def process(self, preview_put_code=200, **stage):
+        self.preview_put_codes = list(preview_put_code) if isinstance(preview_put_code, list) else [preview_put_code]
+        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=self.urlopen), \
+                mock.patch.object(self.client, "run", side_effect=self.stage(**stage)):
+            self.client.process(self.job)
+
+    def test_preview_runs_on_evenly_spaced_small_frames_then_the_full_pipeline(self):
+        self.process()
+        self.assertEqual([(stage, name, base) for stage, name, base, _ in self.stages],
+                         [("previewing", "mac_pipeline.py", "preview"), ("previewing", "undistorted", "preview"),
+                          ("aligning", "mac_pipeline.py", "job"), ("training", "undistorted", "job")])
+        align, train = self.preview_commands
+        self.assertEqual(align[align.index("--max-resolution") + 1], "768")
+        self.assertEqual(train[train.index("--max-resolution") + 1], "512")
+        self.assertEqual(train[train.index("--sh-degree") + 1], "0")
+        self.assertEqual([kwargs.get("timeout") for stage, _, _, kwargs in self.stages if stage == "previewing"],
+                         [worker.PREVIEW_STAGE_TIMEOUT] * 2)
+        self.assertEqual(len(self.preview_frames), 12)
+        self.assertEqual((self.preview_frames[0], self.preview_frames[-1]), ("frame_00000.jpg", "frame_00029.jpg"))
+        self.assertEqual([name for name, _ in self.puts], ["preview.spz", "result.spz", "result"])
+        self.assertEqual(self.puts[0][1], b"spz:preview.ply")
+        statuses = [body["status"] for body in self.patches]
+        self.assertEqual(statuses[statuses.index("aligning"):], ["aligning", "training", "exporting"])
+        self.assertNotIn("previewing", statuses[statuses.index("aligning"):])
+        self.assertIn("preview uploaded", self.output.getvalue())
+        self.assertIn("Completed capture", self.output.getvalue())
+
+    def test_a_failed_preview_is_skipped_and_the_full_scene_still_builds(self):
+        for case in ({"fail_preview": "align"}, {"preview_put_code": 404}):
+            with self.subTest(**case):
+                self.patches.clear(), self.puts.clear(), self.stages.clear()
+                self.output.seek(0), self.output.truncate()
+                shutil.rmtree(self.root / "job", ignore_errors=True)
+                self.process(**case)
+                self.assertIn("preview skipped", self.output.getvalue())
+                self.assertEqual([body["status"] for body in self.patches if body["status"] != "previewing"][:3],
+                                 ["aligning", "training", "exporting"])
+                self.assertEqual([name for name, _ in self.puts][-2:], ["result.spz", "result"])
+                self.assertIn("Completed capture", self.output.getvalue())
+
+    def test_a_lost_lease_during_the_preview_fails_the_attempt(self):
+        self.process(fail_preview="lease")
+        self.assertNotIn("aligning", [body["status"] for body in self.patches])
+        self.assertEqual(self.patches[-1]["status"], "failed")
+        self.assertEqual(self.puts, [])
+        self.assertFalse((self.root / "job").exists())
+
+    def test_a_preview_rejected_with_409_is_a_lost_lease(self):
+        self.process(preview_put_code=409)
+        self.assertEqual(self.patches[-1]["status"], "failed")
+        self.assertEqual([name for name, _ in self.puts], ["preview.spz"])
+        self.assertEqual([stage for stage, *_ in self.stages], ["previewing", "previewing"])
+        self.assertNotIn("aligning", [body["status"] for body in self.patches])
+
+    def test_jobs_without_a_previewing_status_skip_the_preview(self):
+        del self.job["status"]  # a server that predates S11
+        self.process()
+        self.assertEqual([stage for stage, *_ in self.stages], ["aligning", "training"])
+        self.assertNotIn("aligning", [body["status"] for body in self.patches])  # already aligning
+
+    def test_frame_selection_keeps_all_frames_when_there_are_few(self):
+        photos = self.root / "photos"
+        photos.mkdir()
+        for index in range(10):
+            (photos / f"frame_{index:05d}.jpg").write_bytes(b"jpg")
+        self.assertEqual(worker.Worker.select_preview_frames(photos, self.root / "few", 24), 10)
+        self.assertEqual(worker.Worker.select_preview_frames(photos, self.root / "some", 4), 4)
+        self.assertEqual(sorted(path.name for path in (self.root / "some").iterdir()),
+                         ["frame_00000.jpg", "frame_00003.jpg", "frame_00006.jpg", "frame_00009.jpg"])
+        self.assertTrue((self.root / "some/frame_00003.jpg").is_symlink())
+
+    def test_claim_asks_for_a_preview_only_when_enabled(self):
+        bodies = []
+        def urlopen(request, timeout):
+            bodies.append(json.loads(request.data))
+            return io.BytesIO(b'{"job": null}')
+        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=urlopen):
+            self.client.serve(once=True)
+            self.client.preview = "off"
+            self.client.serve(once=True)
+        self.assertEqual(bodies, [{"preview": True}, {}])
+
+    def test_a_preview_put_is_retried_twice_while_still_previewing_then_skipped(self):
+        self.process(preview_put_code=503)
+        self.assertEqual([name for name, _ in self.puts], ["preview.spz"] * 3 + ["result.spz", "result"])
+        statuses = [body["status"] for body in self.patches]
+        self.assertEqual(statuses[:statuses.index("aligning")].count("previewing"), 3)  # one probe per failed PUT
+        self.assertIn("preview skipped", self.output.getvalue())
+
+    def test_a_retried_preview_put_can_succeed(self):
+        self.process(preview_put_code=[503, 200])
+        self.assertEqual([name for name, _ in self.puts], ["preview.spz", "preview.spz", "result.spz", "result"])
+        self.assertIn("preview uploaded", self.output.getvalue())
+
+    def test_bad_preview_output_is_skipped_without_an_upload(self):
+        cases = {
+            "conversion raises a ValueError": mock.patch.object(worker, "load_spz", return_value=mock.Mock(
+                convert=mock.Mock(side_effect=ValueError("not a splat")))),
+            "SPZ over the size cap": mock.patch.object(worker, "load_spz", return_value=mock.Mock(
+                convert=lambda ply, spz: {**self.convert(ply, spz), "spz_bytes": worker.MAX_SPZ_BYTES + 1})),
+            "PLY fails validation": mock.patch.object(worker, "validate_ply", side_effect=[RuntimeError("bad PLY"), None]),
+        }
+        for name, patch in cases.items():
+            with self.subTest(name), patch:
+                self.patches.clear(), self.puts.clear(), self.stages.clear()
+                self.output.seek(0), self.output.truncate()
+                shutil.rmtree(self.root / "job", ignore_errors=True)
+                self.process()
+                self.assertIn("preview skipped", self.output.getvalue())
+                self.assertNotIn("preview.spz", [put for put, _ in self.puts])
+                self.assertIn("aligning", [body["status"] for body in self.patches])
+
+    def test_the_nerfstudio_backend_never_previews_even_under_a_preview_claim(self):
+        self.client.backend = "nerfstudio"
+        with mock.patch.object(self.client, "make_preview") as make_preview:
+            self.process()  # the stubbed stages produce no Nerfstudio outputs, so the job fails later; irrelevant here
+        make_preview.assert_not_called()
+        self.assertEqual(self.patches[0]["status"], "aligning")
+
+    def test_a_worker_with_too_few_or_too_many_preview_frames_is_refused(self):
+        for frames in (1, 11, 101):
+            with self.subTest(frames=frames), self.assertRaises(ValueError):
+                worker.Worker("http://localhost", "t" * 32, 7000, backend="brush", preview="fast", preview_frames=frames)
+        worker.Worker("http://localhost", "t" * 32, 7000, backend="brush", preview="off", preview_frames=1)
+
+    def test_cli_rejects_a_preview_without_brush_or_with_a_bad_frame_count(self):
+        cases = ((["--backend", "nerfstudio", "--preview", "fast"], "--preview needs --backend brush"),
+                 (["--backend", "brush", "--preview", "fast", "--preview-frames", "4"], "Choose 12–100 preview frames."))
+        for argv, message in cases:
+            with self.subTest(argv=argv), \
+                    mock.patch.object(sys, "argv", [worker.__file__, *argv, "--url", "http://127.0.0.1:1", "--once"]), \
+                    mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32}), \
+                    mock.patch.object(worker.signal, "signal"), \
+                    mock.patch("urllib.request.urlopen", side_effect=AssertionError("the CLI must not reach a server")), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                runpy.run_path(worker.__file__, run_name="__main__")
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

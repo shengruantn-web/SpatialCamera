@@ -19,6 +19,16 @@ import urllib.request
 
 
 MAX_SPZ_BYTES = 48 * 1024 * 1024  # Matches the API's cap; SPZ is typically ~1/7 of the PLY.
+# S11 (ADR-0008): the licence-clean fast preview is the same pycolmap + Brush chain on fewer, smaller frames
+# and far fewer steps. No model weights, so nothing here needs a licence decision beyond the full pipeline's.
+# Alignment needs more pixels than training: on the 64-photo South Building set, 40 frames registered
+# 40/40 at 768 px but 24 at 512 px registered 7/24 (docs/plan/runs/2026-12-04-s11-preview.md).
+PREVIEW_ALIGN_RESOLUTION = 768
+PREVIEW_TRAIN_RESOLUTION = 512
+PREVIEW_FRAMES = 40
+PREVIEW_STEPS = 1500
+PREVIEW_SPLATS = 200000
+PREVIEW_STAGE_TIMEOUT = 900  # per preview step; a slower preview is skipped, never waited on
 
 
 def load_spz():
@@ -225,7 +235,8 @@ EXIT_SIGNALS = ExitSignals()
 class Worker:
     def __init__(self, base_url, token, iterations, backend="nerfstudio", brush="brush_app",
                  max_resolution=1200, max_splats=300000, *, heartbeat_interval=25,
-                 retry_delays=(5, 15, 45, 120), recovery_dir=None, ffmpeg="ffmpeg", ffprobe="ffprobe"):
+                 retry_delays=(5, 15, 45, 120), recovery_dir=None, ffmpeg="ffmpeg", ffprobe="ffprobe",
+                 preview="off", preview_frames=PREVIEW_FRAMES):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.iterations = iterations
@@ -242,6 +253,11 @@ class Worker:
         # S10: video captures need both; their absence fails only video jobs, with a clear message.
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
+        # S11: "fast" asks the server for a `previewing` stage at claim (Brush backend only).
+        self.preview = preview
+        self.preview_frames = preview_frames
+        if preview == "fast" and not 12 <= preview_frames <= 100:
+            raise ValueError("Choose 12–100 preview frames.")
         # Optional headers supplied by the chosen hosting gateway; never log them.
         self.gateway_headers = json.loads(os.environ.get("SPATIAL_GATEWAY_HEADERS", "{}"))
 
@@ -329,8 +345,9 @@ class Worker:
             # Includes HTTP 404 from a server that predates SPZ, and 400/413 rejections.
             print(f"Capture {job_id}: SPZ upload failed ({exc}); delivering the PLY only.", flush=True)
 
-    def upload_result(self, job_id, lease, path, lease_lost, *, endpoint="result", retry_delays=None):
-        label = "Result" if endpoint == "result" else "SPZ"
+    def upload_result(self, job_id, lease, path, lease_lost, *, endpoint="result", retry_delays=None,
+                      probe_status="exporting"):
+        label = {"result": "Result", "preview.spz": "Preview"}.get(endpoint, "SPZ")
         retry_delays = self.retry_delays if retry_delays is None else tuple(retry_delays)
         if lease_lost.is_set():
             raise RuntimeError(f"The processing lease was lost before {label.lower()} upload.")
@@ -368,7 +385,7 @@ class Worker:
                 # Servers may close an unauthorized PUT before reading its body,
                 # which urllib exposes as a network error instead of HTTP 409.
                 try:
-                    self.request(f"{job_id}/status", "PATCH", {"status": "exporting"}, lease)
+                    self.request(f"{job_id}/status", "PATCH", {"status": probe_status}, lease)
                 except urllib.error.HTTPError as exc:
                     exc.close()
                     if exc.code in (401, 403, 409):
@@ -382,6 +399,56 @@ class Worker:
             delay = retry_delays[attempt - 1]
             print(f"{label} upload failed ({detail}); retrying in {delay:g}s.", flush=True)
             lease_lost.wait(delay)
+
+    @staticmethod
+    def select_preview_frames(photos, destination, count):
+        """S11: links `count` evenly spaced photos (all of them, if fewer) into `destination`. Returns how many."""
+        frames = sorted(path for path in photos.iterdir() if path.is_file())
+        if len(frames) > count:
+            frames = [frames[round(index * (len(frames) - 1) / (count - 1))] for index in range(count)]
+        destination.mkdir(parents=True, exist_ok=True)
+        for frame in frames:
+            (destination / frame.name).symlink_to(frame)
+        return len(frames)
+
+    def make_preview(self, job_id, lease, root, photos, run, lease_lost):
+        """S11 (ADR-0008, spec §7.12): a rough splat from a few small frames, uploaded while `previewing`.
+
+        Best effort: any failure but a lost lease is logged and the full pipeline continues. The full
+        pipeline never reads the preview's files, which are removed before it starts."""
+        preview = root / "preview"
+        try:
+            frames = preview / "photos"
+            selected = self.select_preview_frames(photos, frames, self.preview_frames)
+            dataset, exported = preview / "dataset", preview / "export"
+            run([sys.executable, str(Path(__file__).with_name("mac_pipeline.py")),
+                 str(frames), str(dataset), "--max-resolution", str(PREVIEW_ALIGN_RESOLUTION)],
+                preview / "alignment.log", timeout=PREVIEW_STAGE_TIMEOUT)
+            exported.mkdir()
+            run([self.brush, str(dataset / "undistorted"),
+                 "--total-steps", str(PREVIEW_STEPS), "--max-resolution", str(PREVIEW_TRAIN_RESOLUTION),
+                 "--max-splats", str(PREVIEW_SPLATS), "--sh-degree", "0",
+                 "--export-every", str(PREVIEW_STEPS), "--export-path", str(exported),
+                 "--export-name", "preview.ply"], preview / "training.log", cwd=preview, timeout=PREVIEW_STAGE_TIMEOUT)
+            ply = exported / "preview.ply"
+            if not ply.is_file():
+                raise RuntimeError("no preview PLY was produced")
+            validate_ply(ply)
+            spz = preview / "preview.spz"
+            stats = load_spz().convert(ply, spz)
+            if stats["spz_bytes"] > MAX_SPZ_BYTES:
+                raise RuntimeError("the preview is over the SPZ size limit")
+            self.upload_result(job_id, lease, spz, lease_lost, endpoint="preview.spz",
+                               retry_delays=self.retry_delays[:2], probe_status="previewing")
+            print(f"Capture {job_id}: preview uploaded ({stats['spz_bytes']} bytes, {stats['points']} splats "
+                  f"from {selected} frames).", flush=True)
+        except Exception as exc:
+            if lease_lost.is_set():
+                raise
+            # Includes HTTP 404 from a server that predates previews; the full scene is still coming.
+            print(f"Capture {job_id}: preview skipped ({type(exc).__name__}: {exc}); building the full scene.", flush=True)
+        finally:
+            shutil.rmtree(preview, ignore_errors=True)
 
     def prune_recovery(self):
         files = sorted((path for path in self.recovery_dir.glob("*.ply") if path.is_file()),
@@ -415,13 +482,16 @@ class Worker:
                     if lease_lost.is_set():
                         raise RuntimeError("The server connection or processing lease was lost.")
                     if time.monotonic() > deadline:
-                        raise RuntimeError("Processing exceeded the two-hour stage limit.")
+                        limit = "two-hour" if timeout == 7200 else f"{max(1, round(timeout / 60))}-minute"
+                        raise RuntimeError(f"Processing exceeded the {limit} stage limit.")
             finally:
                 # Descendants can survive even when their direct parent has exited.
                 terminate_process_group(process, terminate_timeout)
         if process.returncode:
             print(log_path.read_text(errors="replace")[-6000:], flush=True)
-            raise RuntimeError(f"{stage.capitalize()} failed. Try sharper photos with more overlap and a still subject.")
+            # Under a preview claim, frame extraction runs while `previewing`; it reads as it would without one.
+            label = "aligning" if stage == "previewing" else stage
+            raise RuntimeError(f"{label.capitalize()} failed. Try sharper photos with more overlap and a still subject.")
 
     def process(self, job):
         caffeinate = None
@@ -454,7 +524,8 @@ class Worker:
 
     def _process(self, job):
         job_id, lease = job["id"], job["lease"]
-        stage = "aligning"
+        # S11: the server names the first stage; servers that predate previews omit it and start `aligning`.
+        stage = "previewing" if job.get("status") == "previewing" else "aligning"
         stop = threading.Event()
         lease_lost = threading.Event()
         lock = threading.Lock()
@@ -511,6 +582,10 @@ class Worker:
                     extension = ".jpg" if image["mime"] == "image/jpeg" else ".png"
                     data = self.request(f"{job_id}/images/{image['id']}", lease=lease, raw=True)
                     (photos / f"frame_{index:05d}{extension}").write_bytes(data)
+                if stage == "previewing":
+                    if self.backend == "brush":
+                        self.make_preview(job_id, lease, root, photos, run, lease_lost)
+                    status("aligning")
                 dataset, outputs, exported = root / "dataset", root / "outputs", root / "export"
                 if self.backend == "brush":
                     run([sys.executable, str(Path(__file__).with_name("mac_pipeline.py")),
@@ -581,7 +656,7 @@ class Worker:
         print(f"Worker started ({self.backend}). Waiting for queued captures.", flush=True)
         while True:
             try:
-                result = self.request("claim", "POST", {})
+                result = self.request("claim", "POST", {"preview": True} if self.preview == "fast" else {})
                 if result.get("job"):
                     print(f"Claimed capture {result['job']['id']}", flush=True)
                     self.process(result["job"])
@@ -617,6 +692,9 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true", help="Process at most one queued capture and exit")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg for video captures (S10)")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe for video captures (S10)")
+    parser.add_argument("--preview", choices=("off", "fast"), default="off",
+                        help="S11: build a rough preview before the full scene (Brush backend only)")
+    parser.add_argument("--preview-frames", type=int, default=PREVIEW_FRAMES, help="Photos or video frames the preview uses")
     args = parser.parse_args()
     token = os.environ.get("WORKER_TOKEN", "")
     if not token and args.env_file:
@@ -630,6 +708,10 @@ if __name__ == "__main__":
         parser.error("Choose 1000–30000 iterations.")
     if not 256 <= args.max_resolution <= 4096 or not 1000 <= args.max_splats <= 1000000:
         parser.error("Use resolution 256–4096 and 1,000–1,000,000 splats.")
+    if args.preview != "off" and args.backend != "brush":
+        parser.error("--preview needs --backend brush; the CUDA preview is not built yet (ADR-0008).")
+    if args.preview == "fast" and not 12 <= args.preview_frames <= 100:
+        parser.error("Choose 12–100 preview frames.")
     if args.backend == "brush":
         # Importing pycolmap installs signal handlers. Only the alignment
         # subprocess may import it; the worker must retain EXIT_SIGNALS.
@@ -656,4 +738,5 @@ if __name__ == "__main__":
               "(brew install ffmpeg).", flush=True)
     Worker(args.url, token, args.iterations, args.backend, args.brush,
            args.max_resolution, args.max_splats, recovery_dir=args.recovery_dir,
-           ffmpeg=args.ffmpeg, ffprobe=args.ffprobe).serve(args.once)
+           ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
+           preview=args.preview, preview_frames=args.preview_frames).serve(args.once)

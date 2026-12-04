@@ -1,7 +1,7 @@
 # Spec: Capture state machine and worker protocol
 
-**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10) and S10 (video input, §7.11). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
-**Related**: PRD R1.5, R2–R3, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0009
+**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11) and S11 (fast preview, §7.12). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
+**Related**: PRD R1.5, R2–R3, R3.7, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0009
 
 ## 1. Capture states
 
@@ -13,18 +13,21 @@ uploading ──submit──▶ queued ──claim──▶ aligning ──▶ t
     └── (new capture)
 
 uploading / queued / ready / failed ──owner DELETE──▶ deleting ──purge, then grace──▶ (rows removed)     [S7, §7.10]
+
+queued ──claim { preview: true }──▶ previewing ──▶ aligning ──▶ …   (S11, only for a worker run with --preview fast; §7.12)
 ```
 
 | State | Entered when | Left when |
 |---|---|---|
 | `uploading` | `POST /api/captures` creates manifest | All images uploaded and owner submits |
 | `queued` | Owner submits (from `uploading` or `failed`) | A worker claims it (oldest `created_at` first) |
-| `aligning` / `training` / `exporting` | Worker claim / `PATCH status` (forward by exactly one step, or same step as heartbeat) | Next stage, `failed`, or lease expiry |
+| `previewing` (S11) | Worker claim with `{ "preview": true }` (§7.12) | `PATCH status` to `aligning`, `failed`, or lease expiry |
+| `aligning` / `training` / `exporting` | Worker claim (without a preview) / `PATCH status` (forward by exactly one step, or same step as heartbeat) | Next stage, `failed`, or lease expiry |
 | `ready` | Worker `PUT result` while `exporting` with a valid lease; the same conditional UPDATE sets `result_key` and, if the attempt stored an SPZ, `spz_bytes` | Terminal |
 | `failed` | Worker reports `failed`, or `updated_at` older than 10 min in an active state (lease expiry, see §7.4) | Owner resubmits |
 | `deleting` (S7) | Owner `DELETE` on a capture with no live lease (`uploading`, `queued`, `ready`, `failed`) | Its objects are purged by the same request or by the cron; the row stays as a tombstone for `PURGE_GRACE_MS` (1 h) and is removed by the cron after a final empty listing (§7.10). Hidden from the owner (404 everywhere), never claimed, resubmitted, renamed or uploaded to |
 
-Each transition records its entry time in `queued_at`, `aligning_at`, `training_at`, `exporting_at`, `ready_at` or `failed_at` (ms). A same-stage heartbeat does not move the timestamp. Resubmitting resets `aligning_at`…`failed_at` and `alignment_ratio`, so the columns always describe the current attempt (PRD X2).
+Each transition records its entry time in `queued_at`, `previewing_at` (S11), `aligning_at`, `training_at`, `exporting_at`, `ready_at` or `failed_at` (ms). A same-stage heartbeat does not move the timestamp. Resubmitting resets `previewing_at`…`failed_at` and `alignment_ratio`, so the columns always describe the current attempt (PRD X2).
 
 Invariants:
 - I1. A capture in an active state has exactly one non-null `lease`; `uploading`, `queued`, `ready` and `failed` have none. (Before S2 a worker-reported `failed` kept its lease until resubmit; it is now cleared in the same UPDATE, and the stale-lease sweep clears any lease left on a `failed` row by older code, §7.4.)
@@ -44,7 +47,7 @@ All routes require the `oai-authenticated-user-email` header (or `LOCAL_DEV` on 
 | GET | `/api/health` | `{ storage, processor }`; processor = worker seen in last 90 s |
 | GET | `/api/captures` | Owner's latest 100 captures |
 | POST | `/api/captures` | Create manifest `{ name, images[{name,bytes,mime}] }` → `{ id, images[{id,…}] }`. S10: or one video, `{ name, source: "video", keep_video?, video: {name,bytes,mime} }` → `{ id, video: { part_bytes, parts } }` (§7.11) |
-| GET | `/api/captures/:id` | Capture + image upload flags. The capture includes `uploaded_count` (the stored counter while `uploading`; `image_count` in every later state, which I2 and I5 make exact), the stage timestamps (`queued_at` … `failed_at`, ms or null), `alignment_ratio` (0–1 or null), `result_bytes` (the PLY) and `spz_bytes` (the SPZ, or null when the result is PLY-only). Never includes `lease`, `result_key` or object keys. S10 adds `source_kind` (`photos`\|`video`), `video_bytes`, `video_uploaded`, `keep_video` and `video_stored`, which is 1 while the source video exists. `video_stored` is derived, so the key never leaves the server |
+| GET | `/api/captures/:id` | Capture + image upload flags. The capture includes `uploaded_count` (the stored counter while `uploading`; `image_count` in every later state, which I2 and I5 make exact), the stage timestamps (`queued_at` … `failed_at`, ms or null), `alignment_ratio` (0–1 or null), `result_bytes` (the PLY) and `spz_bytes` (the SPZ, or null when the result is PLY-only). Never includes `lease`, `result_key` or object keys. S10 adds `source_kind` (`photos`\|`video`), `video_bytes`, `video_uploaded`, `keep_video` and `video_stored`, which is 1 while the source video exists. `video_stored` is derived, so the key never leaves the server. S11 adds `previewing_at` and `preview_bytes` (null unless a preview can be loaded now) |
 | PUT | `/api/captures/:id/images/:imageId` | Upload bytes; must match manifest size and JPEG/PNG signature. Only while `uploading`; a PUT that loses a race with submit returns 409 and changes nothing (§7.2) |
 | POST | `/api/captures/:id/submit` | `uploading`/`failed` → `queued`. A video capture needs a completed video upload (§7.11) |
 | POST | `/api/captures/:id/video/upload` | S10: start (or restart) the video's R2 multipart upload → 201 `{ upload, part_bytes, parts }`. Only while `uploading` and before an upload has completed. A restart aborts the upload it replaces |
@@ -54,6 +57,7 @@ All routes require the `oai-authenticated-user-email` header (or `LOCAL_DEV` on 
 | GET | `/api/captures/:id/video[?download]` | S10: the stored video, for its owner only. 404 once it has been deleted (§7.11) |
 | GET | `/api/captures/:id/scene?v=<ready_at>` | What the viewer loads when `ready`: the SPZ if the attempt published one, otherwise the PLY. `X-Splat-Format: spz\|ply`. Cached `private, max-age=31536000, immutable` only when `v` equals the capture's `ready_at` (a resubmit changes it, so the URL changes); otherwise `private, no-store` (§7.6) |
 | GET | `/api/captures/:id/result.ply[?download]` | The PLY archive (full precision) when `ready`, read from `result_key`; `?download` adds `Content-Disposition: attachment` |
+| GET | `/api/captures/:id/preview?v=` | S11: the attempt's fast preview (SPZ, `X-Splat-Format: spz`) while the capture is `previewing`…`exporting` and the worker stored one; otherwise 404. Always `private, no-store`. `preview_bytes` on the capture says whether it exists (§7.12) |
 | PATCH | `/api/captures/:id` | (S7) Rename: `{ name }`, trimmed, 1–80 characters (the create rule, `validateName`), else 400 → `{ capture }`. Any state but `deleting`; `updated_at` is not changed (it is the lease clock) |
 | DELETE | `/api/captures/:id` | (S7) Delete the capture, its photos and its results (§7.10). 409 while `aligning`/`training`/`exporting` hold a live lease; 200 `{ deleted: true }` once every object is gone (the hidden tombstone row stays until the grace window ends); 202 `{ deleted: true, pending: true }` when the cron finishes a large capture (it is already hidden) |
 | GET | `/api/captures/:id/shares` | S8: the capture's share links, newest first (at most 100): `{ id, created_at, revoked_at, views, allow_download }`. Never a token or its hash (§7.9) |
@@ -77,10 +81,11 @@ All routes require `Authorization: Bearer <WORKER_TOKEN>` (≥ 32 chars, compare
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/api/worker/claim` | Atomically claim oldest `queued` → `{ job: { id, image_count, source_kind, lease, images[], video? } \| null }`. S10: a video job has `images: []` and `video: { bytes, mime }` |
+| POST | `/api/worker/claim` | Atomically claim oldest `queued` → `{ job: { id, status, image_count, source_kind, lease, images[], video? } \| null }`. S10: a video job has `images: []` and `video: { bytes, mime }`. S11: a body of `{ "preview": true }` claims into `previewing` instead of `aligning`; any other body (or none) keeps the old behaviour |
 | GET | `/api/worker/:id/video` | S10: download the source video (lease holder only) |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | PATCH | `/api/worker/:id/status` | `{ status, error?, metrics? }` — heartbeat (same stage), advance one stage, or `failed`. Optional `metrics: { alignment_ratio }` (number 0–1, else 400; unknown keys ignored; a missing value keeps the stored one) |
+| PUT | `/api/worker/:id/preview.spz` | S11: the attempt's fast preview, an SPZ (`Content-Length` 1 B–48 MB, fully validated like `result.spz`). Only while `previewing` under a live lease, else 409; a repeat replaces the previous preview (§7.12) |
 | PUT | `/api/worker/:id/result.spz` | Optional, before `result`: SPZ, `Content-Length` 1 B–48 MB, stored under its own key in the attempt's folder and recorded on the row, but **not** published. Same lease, freshness and 409 rules as `result`; a repeat after `ready` returns 200 and changes nothing; 400 for a body that is not a complete, valid SPZ (§7.6) |
 | PUT | `/api/worker/:id/result` | Gaussian PLY, `Content-Length` 1 B–90 MB, streamed to R2; completes the job and publishes the attempt's SPZ, if stored, in the same UPDATE. Idempotent: a repeat from the lease that already made the capture `ready` returns 200 and changes nothing (its upload is deleted); any other lease gets 409 |
 
@@ -377,6 +382,47 @@ A worker without ffmpeg or ffprobe warns at start-up and fails only video jobs (
 Deleting at extraction would need a new call from the worker to the API, and a failed alignment or training run would then need a fresh upload. `video_stored` tells the UI whether the video still exists. The owner chooses `keep_video` at upload ("Keep the original video") and cannot change it afterwards in this shipment.
 
 **Shares.** No share route serves the video. The public routes (§7.9) serve only the scene, the PLY download and `info`, and the share query (`SHARED_SELECT`) reads no video column. Only two routes read `video_key`: the owner's `GET video`, behind the owner lookup, and the worker's `GET :id/video`, for the lease holder.
+
+### 7.12 Fast preview (S11, ADR-0008 as amended, PRD R3.7)
+
+A worker run with `--preview fast` makes a rough splat from a few small frames and uploads it before the full build. The owner's Studio shows it, labelled as a preview, until the full scene is ready. It is built from the same licence-clean parts as the full pipeline (pycolmap and Brush) and uses no model weights (ADR-0008 amendment).
+
+**State.** `previewing` is an active state between `queued` and `aligning`. A capture enters it only when the claiming worker sends `{ "preview": true }`. Any other claim body, or none, claims into `aligning` as before, so old workers and the Nerfstudio backend are unaffected. Everything that holds for an active state holds for `previewing`: one live lease (I1), heartbeats, lease expiry (§7.4), and a 409 for an owner `DELETE` (§7.10). The worker leaves it with `PATCH status` → `aligning`, which is the usual one-step advance and stamps `aligning_at`. `previewing_at` records the claim.
+
+**Storage.** Migration `0006_preview_tier` (schema-only) adds `previewing_at`, `preview_key` and `preview_bytes`.
+- `PUT /api/worker/:id/preview.spz` streams the body to a fresh key `{id}/attempts/{lease hash}/preview.{uuid}.spz`. It is validated exactly like `result.spz` (§7.6: a full streaming inflate with an exact size check, 48 MB at most).
+- One `committing()` batch reads the previous `preview_key` and records the new key and size. The update is conditional on `id`, `lease`, `status='previewing'` and a fresh `updated_at`.
+- If that update matches no row, the request deletes its object, expires the capture if its lease is stale, and returns 409. The worker treats 409 as a lost lease.
+- A repeat PUT replaces the preview and deletes the object it replaced.
+- The capture must be `previewing` when the request starts and when it commits, so a preview can never be attached to a later stage.
+
+**Lifetime.** The preview belongs to the attempt and is never published.
+- `preview_key` and `preview_bytes` are cleared together with the attempt's unpublished SPZ (`UNPUBLISHED_CLEARED`) by:
+  - every claim;
+  - a worker-reported `failed`;
+  - the stale-lease sweep and per-row expiry;
+  - publication, in the same conditional UPDATE that sets `ready`.
+- The object itself lives under `attempts/`, so attempt collection (§7.7) deletes it once nothing references it: right after publish, or from the cron. Resubmitting a failed capture changes nothing extra, because the failure has already cleared the columns.
+- `GET /api/captures/:id/preview` serves the object only while the capture is in an active state and `preview_key` is set. Otherwise it returns 404. It is always `private, no-store`, because the route serves whichever preview the current attempt holds.
+- The owner API reports `preview_bytes` as null outside active states, so the client only asks for a preview that can exist.
+- Shares (§7.9) read only `ready` captures and never read `preview_key`, so a preview cannot be shared.
+
+**Worker** (`Worker.make_preview` in `gpu-worker/worker.py`). Brush backend only; `--preview` with `--backend nerfstudio` is a usage error ("the CUDA preview is not built yet").
+1. After the photos are downloaded (or a video's frames are extracted; §7.11), it links `--preview-frames` (default 40, 12–100) evenly spaced photos into `preview/photos`. With fewer photos it uses them all.
+2. `mac_pipeline.py` aligns them at 768 px. Brush then trains 1500 steps at 512 px, SH degree 0, at most 200,000 splats. Each step runs as a stage subprocess (process group, heartbeat, `previewing` status) with a 15-minute timeout.
+3. It validates the PLY, converts it to SPZ (§7.6), and uploads it to `preview.spz` with the first two retry delays. The upload's confirming probe is a `previewing` heartbeat.
+4. It deletes `preview/` and sends `PATCH status` → `aligning`. The full pipeline then runs unchanged on all the photos.
+
+A preview failure is never fatal. This covers a failed or timed-out step, an SPZ over 48 MB, a 404 from a server without the route, and any HTTP error but 409. The worker logs "preview skipped (…); building the full scene." and continues. A lost lease (409, 401/403, or five failed heartbeats) fails the attempt as in any stage. The defaults come from the South Building set: 24 frames at 512 px registered only 7/24 and the preview was skipped, while 40 frames at 768 px registered 40/40 (`docs/plan/runs/2026-12-04-s11-preview.md`).
+
+**Client.**
+- `processingStatuses` (`lib/types.ts`) lists `previewing`, so polling, the lock on deleting and the stage list treat it like any processing state.
+- `stagesFor(capture)` shows the "Making a quick preview" step only for captures that entered it.
+- `pollSignature` includes `previewing_at` and `preview_bytes`, so a newly stored preview re-renders the Studio.
+- While processing, and when `preview_bytes` is set, the viewer loads `/api/captures/:id/preview?v=<previewing_at>-<preview_bytes>`. The URL stays the same across the processing stages, so the viewer does not reload the preview or reset the camera when the stage changes. Each new attempt gets a new URL, because the claim stamps a new `previewing_at`. A repeated PUT within one attempt keeps the URL if the size is unchanged. The worker repeats a PUT only to retry identical bytes, so the viewer never shows a stale preview. The viewer shows the label "QUICK PREVIEW" and the caption "a rough draft while the full scene is built" (ADR-0005).
+- Once the capture is `ready`, the viewer switches to the scene.
+
+**Not built.** A CUDA (gsplat) preview, a pose-model preview (MapAnything-apache or VGGT-Commercial), and seeding a failed full alignment with preview poses (ADR-0008 amendment).
 
 ## 8. Client-side preparation (S6, S9; R1.3, R1.4, R1.6)
 
