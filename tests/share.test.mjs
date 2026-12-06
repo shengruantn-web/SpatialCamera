@@ -23,11 +23,20 @@ before(async () => {
     import { refuseFraming } from "./worker/framing.ts";
     const renderPage = async request => new Response('<!doctype html><title>rendered</title>' + new URL(request.url).pathname,
       { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'SAMEORIGIN', 'Cache-Control': 'public, max-age=600' } });
+    // S15, test-only stand-in for the Workers Rate Limiting binding, chosen by "x-test-limiter": "allow" lets
+    // every key through, "deny:<ip>" refuses that key, "throw" fails like an outage. Keys seen are recorded.
+    const limiterKeys = [];
+    const stubLimiter = mode => ({ async limit({ key }) {
+      limiterKeys.push(key);
+      if (mode === 'throw') throw new Error('rate limiter unavailable');
+      return { success: !(mode.startsWith('deny:') && key === mode.slice(5)) };
+    } });
     export default { fetch(request, env, ctx) {
       const url = new URL(request.url);
       if (url.pathname === '/__test/is-share-path') return Response.json(JSON.parse(url.searchParams.get('paths')).map(isSharePath));
       if (url.pathname === '/__test/tokens') return Response.json(Array.from({ length: 50 }, newShareToken));
       if (url.pathname === '/__test/purge') return purgeDeletedCaptures(env).then(removed => Response.json(removed)); // S7
+      if (url.pathname === '/__test/limiter-keys') return Response.json(limiterKeys.splice(0)); // S15
       if (url.pathname.startsWith('/api/')) return handleApi(request, env, ctx);
       if (isSharePath(url.pathname)) {
         // workerd always fills in CF-Connecting-IP (127.0.0.1 locally); this test-only header removes it,
@@ -36,7 +45,8 @@ before(async () => {
           request = new Request(request);
           request.headers.delete('cf-connecting-ip');
         }
-        return handleSharePublic(request, env, renderPage);
+        const limiter = request.headers.get('x-test-limiter'); // S15
+        return handleSharePublic(request, limiter ? { ...env, SHARE_LIMITER: stubLimiter(limiter) } : env, renderPage);
       }
       // Stands in for the app router, wrapped like worker/index.ts wraps it: ?type, ?csp and ?xfo set the
       // response the "router" produced.
@@ -364,6 +374,36 @@ test('the public rate limiter trips per client, before any lookup', async () => 
     // Requests without CF-Connecting-IP (never the case behind Cloudflare's edge) are not pooled into one
     // bucket that a single client could exhaust for everyone: they are not limited at all.
     for (let i = 0; i < 6; i++) assert.equal((await limited.dispatchFetch('http://localhost/s/unknown-token/info', { headers: { 'x-test-drop-client-ip': '1' } })).status, 404);
+  } finally { await limited.dispose(); }
+});
+
+test('S15: a SHARE_LIMITER binding decides when bound, keyed by client IP; a failing one falls back', async () => {
+  // A tiny per-isolate budget, so any request the per-isolate limiter counted would show.
+  const limited = newMiniflare({ SHARE_RATE_LIMIT: '3' });
+  try {
+    await applyMigrations(await limited.getD1Database('DB'));
+    const hit = (ip, mode) => limited.dispatchFetch('http://localhost/s/unknown-token/info', { headers: { 'cf-connecting-ip': ip, 'x-test-limiter': mode } });
+    const keys = async () => (await limited.dispatchFetch('http://localhost/__test/limiter-keys')).json();
+    // Allowed: the request goes on to the token lookup (unknown token → 404), well past the per-isolate budget.
+    for (let i = 0; i < 6; i++) assert.equal((await hit('203.0.113.20', 'allow')).status, 404);
+    assert.deepEqual(await keys(), Array(6).fill('203.0.113.20'));
+    // Limited: 429 before any lookup, with the binding's period as Retry-After.
+    const denied = await hit('203.0.113.21', 'deny:203.0.113.21');
+    assert.equal(denied.status, 429);
+    assert.equal(denied.headers.get('retry-after'), '60');
+    assert.equal(denied.headers.get('cache-control'), 'no-store');
+    assert.equal((await hit('198.51.100.21', 'deny:203.0.113.21')).status, 404);
+    assert.deepEqual(await keys(), ['203.0.113.21', '198.51.100.21']);
+    // No client IP: nothing to key on, so the binding is not asked and nothing is limited.
+    const anonymous = await limited.dispatchFetch('http://localhost/s/unknown-token/info', { headers: { 'x-test-drop-client-ip': '1', 'x-test-limiter': 'deny:' } });
+    assert.equal(anonymous.status, 404);
+    assert.deepEqual(await keys(), []);
+    // Throwing: fail open to the per-isolate limiter (3 per minute here), not to "no limit" or to 500s.
+    for (let i = 0; i < 3; i++) assert.equal((await hit('203.0.113.22', 'throw')).status, 404);
+    const fallback = await hit('203.0.113.22', 'throw');
+    assert.equal(fallback.status, 429);
+    assert.ok(Number(fallback.headers.get('retry-after')) >= 1);
+    assert.equal((await keys()).length, 4);
   } finally { await limited.dispose(); }
 });
 
