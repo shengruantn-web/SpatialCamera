@@ -44,7 +44,7 @@ export default function SharePanel({ captureId, name }: { captureId: string; nam
 
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   const link = created ? `${origin}${created.path}` : "";
-  const snippet = created ? `<iframe src="${link}/embed" title="${escapeAttr(name)} (3D scene)" width="640" height="480" style="border:0" allow="fullscreen" allowfullscreen loading="lazy" referrerpolicy="no-referrer"></iframe>` : "";
+  const snippet = created ? `<iframe src="${link}/embed" title="${escapeAttr(name)} (3D scene)" width="640" height="480" style="border:0" allow="fullscreen; xr-spatial-tracking" allowfullscreen loading="lazy" referrerpolicy="no-referrer"></iframe>` : "";
 
   async function copy(text: string, what: string) {
     try { await navigator.clipboard.writeText(text); setAnnounce(`${what} copied to the clipboard.`); }

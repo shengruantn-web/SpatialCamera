@@ -1,16 +1,18 @@
 "use client";
-import { useEffect, useId, useRef, useState } from "react";
-import { Expand, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle } from "lucide-react";
+import { useEffect, useId, useReducer, useRef, useState } from "react";
+import { Expand, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle, Glasses } from "lucide-react";
 import type { SplatMesh } from "@sparkjsdev/spark";
 import type { Vector3, WebGLRenderer } from "three";
 import { attemptController, describeFailure, DownloadError, EngineError, openScene, progressText, sceneOutcome, type Download, type LoadPhase } from "../lib/scene";
 import { applyKeyAction, keyAction, KEY_SHORTCUTS, KEYBOARD_HELP } from "../lib/viewer-keys";
+import { detectImmersiveVr, vrMoveSpeed, vrStartYaw, xrButton, xrNoteVisible, xrReducer, XR_INITIAL } from "../lib/viewer-xr";
 /** `fallbackUrl`: loaded instead when `url` downloads but cannot be decoded (the PLY behind an SPZ). */
 /** `caption` (S8): the line under the name; defaults to "Your captured world". `preview` (S11): a rough draft. */
 /** `lodUrl` (S12): a coarse LOD shown first while `url` downloads behind it; if it fails, `url` loads as usual. */
 export type SceneSource = { url?: string; fallbackUrl?: string; lodUrl?: string; file?: File; name: string; sample?: boolean; caption?: string; preview?: boolean };
 
-type EngineEvents = { onLost: () => void; onRestored: () => void };
+/** `onXr` (S16): whether VR is available, once known, and the start and end of each VR session. */
+type EngineEvents = { onLost: () => void; onRestored: () => void; onXr: (event: "supported" | "unsupported" | "entered" | "exited") => void };
 /**
  * One WebGL context per engine: the renderer, Spark renderer, camera and controls are created once, and a
  * scene change only swaps (and disposes) the SplatMesh. Browsers cap live WebGL contexts, so recreating
@@ -18,17 +20,23 @@ type EngineEvents = { onLost: () => void; onRestored: () => void };
  * fresh engine (a new generation) rather than trusting Spark's GPU state to survive a restore.
  */
 async function createEngine(host: HTMLDivElement, events: EngineEvents) {
+  // S16: asked while the modules download; it never rejects.
+  const vr = detectImmersiveVr(navigator.xr);
   // A chunk that fails to load is a network problem: "Reload scene" rebuilds the engine and retries it.
   const modules: Modules = await Promise.all([
     import("three"), import("@sparkjsdev/spark"), import("three/addons/controls/OrbitControls.js"),
   ]).catch(error => { throw new DownloadError(`Could not load the 3D viewer: ${String(error)}`); });
+  // With VR available the context is XR-compatible from the start, so entering VR skips makeXRCompatible, which on
+  // a multi-GPU machine may lose the context (and a loss rebuilds this viewer, ending the session). A slow XR
+  // runtime only forfeits that head start; it never holds up the viewer.
+  const gl = await Promise.race([vr, new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1000))]) ? xrCompatibleContext() : null;
   let renderer: WebGLRenderer;
-  try { renderer = new modules[0].WebGLRenderer({ antialias: false, alpha: true }); }
+  try { renderer = new modules[0].WebGLRenderer({ antialias: false, alpha: true, ...(gl && { canvas: gl.canvas as HTMLCanvasElement, context: gl }) }); }
   catch (error) { throw new EngineError(String(error)); }
   // Each build step registers its undo, so a failure part-way leaves no listener, observer, Spark renderer,
   // canvas or WebGL context behind.
   const undo: (() => void)[] = [];
-  try { return buildEngine(host, events, modules, renderer, undo); }
+  try { return buildEngine(host, events, modules, renderer, vr, undo); }
   catch (error) {
     for (const step of undo.reverse()) { try { step(); } catch { /* keep releasing the rest */ } }
     try { renderer.dispose(); renderer.forceContextLoss(); } catch { /* already unusable */ }
@@ -36,8 +44,17 @@ async function createEngine(host: HTMLDivElement, events: EngineEvents) {
     throw new EngineError(String(error));
   }
 }
+/** The WebGL2 context three would create (same attributes), made XR-compatible; null if the browser refuses. */
+function xrCompatibleContext() {
+  const canvas = document.createElement("canvas");
+  canvas.style.display = "block";
+  return canvas.getContext("webgl2", {
+    alpha: true, depth: true, stencil: false, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: false,
+    powerPreference: "default", failIfMajorPerformanceCaveat: false, xrCompatible: true,
+  });
+}
 type Modules = [typeof import("three"), typeof import("@sparkjsdev/spark"), typeof import("three/addons/controls/OrbitControls.js")];
-function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents, [THREE, { SparkRenderer, SplatMesh }, { OrbitControls }]: Modules, renderer: WebGLRenderer, undo: (() => void)[]) {
+function buildEngine(host: HTMLDivElement, { onLost, onRestored, onXr }: EngineEvents, [THREE, { SparkRenderer, SparkXr, SplatMesh }, { OrbitControls }]: Modules, renderer: WebGLRenderer, vr: Promise<boolean>, undo: (() => void)[]) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); renderer.setClearColor(0x000000, 0);
   const canvas = renderer.domElement;
   // R4.4: a focusable widget with its own keys (lib/viewer-keys.ts); screen readers pass keys through to it.
@@ -54,17 +71,19 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   let disposed = false;
   let lost = false;
   let frameId = 0;
+  // On demand only; while a VR session presents, its own loop renders every frame instead (S16).
   function requestRender() {
-    if (disposed || lost || frameId) return;
+    if (disposed || lost || frameId || renderer.xr.isPresenting) return;
     frameId = requestAnimationFrame(() => {
       frameId = 0;
-      if (disposed || lost) return;
+      if (disposed || lost || renderer.xr.isPresenting) return;
       orbit.update(); renderer.render(scene, camera);
       if (orbit.autoRotate) requestRender();
     });
   }
   // preventDefault tells the browser we can handle a restore; without it the context stays lost for good.
-  const contextLost = (event: Event) => { event.preventDefault(); lost = true; cancelAnimationFrame(frameId); frameId = 0; onLost(); };
+  // A lost context cannot render VR either: the session ends with it (the rebuilt engine starts without one).
+  const contextLost = (event: Event) => { event.preventDefault(); lost = true; cancelAnimationFrame(frameId); frameId = 0; endSession(); onLost(); };
   const contextRestored = () => onRestored();
   undo.push(() => orbit.dispose());
   canvas.addEventListener("webglcontextlost", contextLost);
@@ -75,7 +94,8 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   const spark = new SparkRenderer({ renderer, onDirty: requestRender }); scene.add(spark);
   undo.push(() => spark.dispose());
   const resize = () => {
-    if (!host.clientWidth || !host.clientHeight) return;
+    // three sizes the canvas for the headset while a session presents, and restores it after.
+    if (!host.clientWidth || !host.clientHeight || renderer.xr.isPresenting) return;
     renderer.setSize(host.clientWidth, host.clientHeight);
     camera.aspect = host.clientWidth / host.clientHeight; camera.updateProjectionMatrix(); requestRender();
   };
@@ -96,6 +116,90 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   };
   canvas.addEventListener("keydown", keydown);
   undo.push(() => canvas.removeEventListener("keydown", keydown));
+
+  // S16 (R5.5, spec §7.14): "View in VR" through Spark's SparkXr. The headset drives `xrCamera` inside `rig`, which
+  // starts where the desktop camera stands, facing the orbit target. The desktop camera and orbit controls are never
+  // moved, so leaving VR puts the desktop view back exactly as it was, keyboard control included.
+  const rig = new THREE.Group();
+  const xrCamera = new THREE.PerspectiveCamera(45, 1, 0.01, 1000);
+  rig.add(xrCamera); scene.add(rig);
+  let sparkXr: InstanceType<typeof SparkXr> | null = null;
+  // `presenting`: this engine announced a session. `entering`: enterXr awaits one. `leave`: exitXr came first, so
+  // the session ends the moment it starts. `starts` counts sessions that reached sessionstart.
+  let presenting = false, entering = false, leave = false, starts = 0, inputFailed = false;
+  /** Ends this engine's session, if any: one three runs, or one Spark has been granted but three has not started. */
+  function endSession() {
+    (renderer.xr.getSession() ?? sparkXr?.session)?.end().catch(() => { /* already ending */ });
+  }
+  /** The VR loop: Spark's thumbstick locomotion moves the rig, then three renders both eyes with the headset pose. */
+  const xrFrame = (_time: number, frame?: XRFrame) => {
+    // Until the session starts, setAnimationLoop runs this on window frames, without an XRFrame: nothing to draw.
+    if (!frame || disposed || lost || !sparkXr) return;
+    try { sparkXr.updateControllers(xrCamera); } catch (error) {
+      // An unexpected gamepad layout must not stop the headset's view (a frozen view in a headset is sickening).
+      if (!inputFailed) console.warn("VR controller input failed; head tracking only.", error);
+      inputFailed = true;
+    }
+    xrCamera.near = camera.near; xrCamera.far = camera.far; // the scene's depth range (place() sets it)
+    renderer.render(scene, xrCamera);
+  };
+  const sessionStart = () => {
+    if (!sparkXr) return;
+    starts++; presenting = true;
+    cancelAnimationFrame(frameId); frameId = 0;
+    // Level (the headset adds pitch and roll), at the desktop camera, facing the orbit target. The rig is never
+    // scaled: SparkRenderer ignores a camera parent's scale, so the scene is seen at its reconstruction scale.
+    rig.position.copy(camera.position);
+    rig.rotation.set(0, vrStartYaw(camera.position, orbit.target), 0);
+    sparkXr.controllers = { moveDirection: true, moveSpeed: vrMoveSpeed(camera.position.distanceTo(orbit.target)) };
+    sparkXr.lastControllersUpdate = 0; // no time step carried over from an earlier session
+    if (leave) endSession(); else onXr("entered");
+  };
+  const sessionEnd = () => {
+    // three restarts its window loop on sessionend; the desktop view renders on demand instead.
+    renderer.setAnimationLoop(null);
+    // three restores the size and pixel ratio it saved when the session started; set them again in case it ended
+    // before that (and to follow a window resized meanwhile).
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); resize(); requestRender();
+    if (presenting) { presenting = false; onXr("exited"); }
+  };
+  renderer.xr.addEventListener("sessionstart", sessionStart);
+  renderer.xr.addEventListener("sessionend", sessionEnd);
+  const releaseXr = () => {
+    endSession(); renderer.setAnimationLoop(null);
+    renderer.xr.removeEventListener("sessionstart", sessionStart); renderer.xr.removeEventListener("sessionend", sessionEnd);
+  };
+  undo.push(releaseXr);
+  void vr.then(supported => {
+    if (disposed) return;
+    if (!supported) { onXr("unsupported"); return; }
+    try {
+      // A detached element: without one Spark adds its own button to <body>. The viewer's React button calls
+      // enterXr. Spark checks support again (and turns phones down) before onReady; checking first also keeps a
+      // rejected check (an iframe without xr-spatial-tracking) from reaching Spark, which would alert() it.
+      sparkXr = new SparkXr({
+        renderer, mode: "vr", element: document.createElement("button"),
+        onReady: ready => { if (!disposed) onXr(ready ? "supported" : "unsupported"); },
+      });
+    } catch (error) { console.warn("VR is unavailable.", error); onXr("unsupported"); }
+  });
+  /**
+   * Starts a VR session; call it straight from the click, since browsers grant one only to a user gesture. True once
+   * the session presents; false if it never did (refused, failed, or the engine went away meanwhile). Spark catches
+   * and logs every failure itself, so a missing sessionstart is the only sign.
+   */
+  async function enterXr(): Promise<boolean> {
+    if (!sparkXr || disposed || lost || entering || presenting || sparkXr.session) return false;
+    entering = true; leave = false;
+    const before = starts;
+    // three expects the loop before the session starts; it switches the loop to the headset's frames itself.
+    renderer.setAnimationLoop(xrFrame);
+    try { await sparkXr.toggleXr(); } finally { entering = false; }
+    if (starts !== before && !disposed) return true;
+    // Leave no session that was granted after all (say, to an engine disposed meanwhile) and no idle loop behind.
+    endSession(); renderer.setAnimationLoop(null);
+    return false;
+  }
   /** Replaces the displayed mesh, disposing the previous one (its GPU textures and worker buffers). */
   function show(mesh: SplatMesh | null) {
     if (shown) { scene.remove(shown); shown.dispose(); }
@@ -105,10 +209,13 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   }
   return {
     THREE, SplatMesh, renderer, scene, camera, orbit, requestRender, show,
+    /** S16: `exit` ends VR now, or as soon as a pending session starts. */
+    xr: { enter: enterXr, exit() { leave = entering; endSession(); } },
     /** What Home does: the loaded scene's framing. */
     setReset(reset: (() => void) | null) { resetView = reset; },
     dispose() {
       if (disposed) return;
+      releaseXr(); // ends any VR session while the context still exists
       show(null); disposed = true;
       // Our own forceContextLoss below must not read as a lost context.
       canvas.removeEventListener("webglcontextlost", contextLost); canvas.removeEventListener("webglcontextrestored", contextRestored);
@@ -145,24 +252,36 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   const helpId = useId();
   // A rebuild removes the old canvas; if it had focus, the new one takes it so a keyboard user is not dropped to <body>.
   const refocus = useRef(false);
+  // S16: the VR button's state, and the engine's VR controls (null until the engine is built).
+  const [xr, dispatchXr] = useReducer(xrReducer, XR_INITIAL);
+  const xrControl = useRef<Engine["xr"] | null>(null);
   const reload = () => { setLost(false); setGeneration(g => g + 1); };
   useEffect(() => {
     const host = container.current!;
+    let current = true;
     const created = createEngine(host, {
       onLost: () => setLost(true),
       onRestored: () => { setLost(false); setGeneration(g => g + 1); },
+      onXr: event => {
+        if (current) dispatchXr(event === "entered" || event === "exited" ? { type: event } : { type: "support", supported: event === "supported" });
+      },
     });
     engine.current = created;
     created.then(instance => {
-      if (!refocus.current || engine.current !== created) return;
+      if (engine.current !== created) return;
+      xrControl.current = instance.xr;
+      if (!refocus.current) return;
       refocus.current = false;
       instance.renderer.domElement.focus({ preventScroll: true });
     }, () => { refocus.current = false; });
     return () => {
+      current = false;
       // Firefox fires no blur when a focused element is removed, so the keyboard hint is cleared here.
       refocus.current = host.contains(document.activeElement);
       setKeyboardFocus(false);
-      engine.current = null; controls.current = null;
+      // Disposing the engine ends its VR session; the next engine detects support afresh.
+      dispatchXr({ type: "reset" });
+      engine.current = null; controls.current = null; xrControl.current = null;
       created.then(instance => instance.dispose(), () => {});
     };
   }, [generation]);
@@ -177,7 +296,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     let framed: { position: Vector3; target: Vector3; radius: number } | null = null;
     // Reset the loading state when synchronizing a new external WebGL scene.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setState(opening); setRotating(false); controls.current = null;
+    setState(opening); setRotating(false); controls.current = null; dispatchXr({ type: "dismiss" });
     /** Downloads (or reads) one scene into a mesh and waits for Spark to settle it. Null once this load is gone. */
     async function decode({ SplatMesh }: Engine, url: string | undefined, phase: LoadPhase) {
       // Real byte counts as Spark reads the stream (ADR-0005). Updates are coalesced to whole percents (or
@@ -302,11 +421,14 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
       // A coarse LOD already on screen goes too (and stops any rotation the disabled controls could not stop):
       // the error stands alone, as it does without a LOD.
       controls.current = null; setRotating(false);
-      created?.then(({ orbit, show, setReset }) => { if (alive) { orbit.autoRotate = false; show(null); setReset(null); } }, () => {});
+      // With nothing left to show, VR ends too.
+      created?.then(({ orbit, show, setReset, xr }) => { if (alive) { orbit.autoRotate = false; show(null); setReset(null); xr.exit(); } }, () => {});
       setState({ ...opening, loading: false, ...describeFailure(error, Boolean(source.fallbackUrl)) });
     });
     return () => {
       alive = false; controls.current = null;
+      // S16: a new scene (or an unmount, or a rebuilt engine) ends VR; the desktop view loads the next one.
+      xrControl.current?.exit();
       abort.abort();
       for (const mesh of pending) discard(mesh);
       pending.clear();
@@ -319,6 +441,17 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   // S12: a coarse LOD is on screen and usable while the full scene downloads behind it.
   const detail = state.phase === "detail" && !state.loading && !state.error;
   const blocked = state.loading || !!state.error || lost;
+  // S16: shown only when VR is supported and a scene (or its coarse LOD) is on screen.
+  const vr = xrButton(xr, !blocked);
+  const vrNote = xrNoteVisible(xr);
+  const toggleVr = () => {
+    const control = xrControl.current;
+    if (!control || xr.phase === "entering") return;
+    if (xr.phase === "presenting") { control.exit(); return; }
+    dispatchXr({ type: "enter" });
+    // Called inside the click: the browser grants a VR session only to a user gesture.
+    void control.enter().then(entered => { if (!entered && xrControl.current === control) dispatchXr({ type: "failed" }); });
+  };
   return <div className="viewer" ref={frame}>
     <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
     <div className="viewer-canvas" ref={container}
@@ -339,8 +472,11 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
           {state.loaded > 0 && !state.received && state.total > 0 && <progress value={state.loaded} max={state.total} aria-label="Full detail download progress" />}</div>}
       </>}
     <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && !detail && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
-      <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => { const promise = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen(); promise?.catch(() => {}); }}><Expand size={16} /></button></div>
+      <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => { const promise = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen(); promise?.catch(() => {}); }}><Expand size={16} /></button>
+        {vr.visible && <button type="button" title={vr.label} aria-label={vr.label} aria-disabled={vr.busy || undefined} onClick={toggleVr}>{vr.busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <Glasses size={16} aria-hidden="true" />}</button>}</div>
     </div>
-    {!blocked && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : "Drag to orbit · Scroll to zoom · Right-drag to pan"}</div>}
+    {/* S16: always present, so "Entering VR…", the session and any failure are announced; on screen while VR starts or runs, or after a failure. */}
+    <p role="status" className={vrNote ? `viewer-xr-note${xr.error ? " error" : ""}` : "sr-only"}>{xr.message}</p>
+    {!blocked && !vrNote && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : "Drag to orbit · Scroll to zoom · Right-drag to pan"}</div>}
   </div>;
 }

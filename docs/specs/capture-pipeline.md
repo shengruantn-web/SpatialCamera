@@ -305,7 +305,7 @@ Image uploads (§7.2) are not covered here: they replace their predecessor in th
 
 No spelling reached the app router's share page without the token check, so `worker/index.ts` routing was not changed. `tests/share.test.mjs` ("every spelling of /s is routed through the token check") covers the share-handler spellings.
 
-**UI.** The Share panel (`components/SharePanel.tsx`) appears under a `ready` capture in the Studio. It is a disclosure button (`aria-expanded`); opening it fetches the list, so view counts are current. Create has an "Allow PLY download" option. The new link and an `<iframe>` snippet are shown once, each with a Copy button, and copy failures are announced. Each link shows its creation time, views and status, a per-link download toggle and Revoke, which asks for confirmation. Changes are announced through a polite live region. The public page and embed are `components/SharedScene.tsx` over the same `SplatViewer`, captioned "Shared scene · view only".
+**UI.** The Share panel (`components/SharePanel.tsx`) appears under a `ready` capture in the Studio. It is a disclosure button (`aria-expanded`); opening it fetches the list, so view counts are current. Create has an "Allow PLY download" option. The new link and an `<iframe>` snippet are shown once, each with a Copy button, and copy failures are announced. The snippet has `allow="fullscreen; xr-spatial-tracking"` (S16, §7.14): without `xr-spatial-tracking` a cross-origin frame gets no WebXR, and the embed shows no VR button. Each link shows its creation time, views and status, a per-link download toggle and Revoke, which asks for confirmation. Changes are announced through a polite live region. The public page and embed are `components/SharedScene.tsx` over the same `SplatViewer`, captioned "Shared scene · view only".
 
 ### 7.10 Capture deletion and retention (S7, PRD R5.3)
 
@@ -472,6 +472,72 @@ A `ready` scene can carry a coarse level of detail (LOD): at most 50,000 splats 
 **Measured** (2026-12-07, the S4 Brush scene, 233,586 splats): the full SPZ is 4.98 MB and the LOD is 862,748 bytes, 5.8× smaller. The scale factor was 1.010, conversion took 0.14 s, and the LOD's bounding box frames the same view as the full scene. A second Brush scene gave a LOD of 857,049 bytes (factor 1.012).
 
 **Not built.** Several LOD levels or tiling, a LOD for the S11 preview, and Spark's own paged LOD formats.
+
+### 7.14 View in VR (S16, PRD R5.5)
+
+Where the browser can start an `immersive-vr` WebXR session, the viewer (Studio, share page and embed) offers **View in VR** through Spark's `SparkXr`. The pure parts (detection, the button's state machine, the start pose and speed) are in `lib/viewer-xr.ts`, tested by `tests/viewer-xr.test.mjs`. The session itself is in `components/SplatViewer.tsx`. `tests/browser/webxr.spec.ts` drives the button against a stubbed `navigator.xr`.
+
+**Detection.**
+- `createEngine` asks `navigator.xr.isSessionSupported("immersive-vr")` while the 3D modules download. No `navigator.xr` (most desktop browsers), a rejection (a cross-origin iframe without `xr-spatial-tracking`) or any answer but `true` means unsupported. The check never throws.
+- When it says yes, the engine creates `SparkXr` with a detached button element, so Spark adds nothing to the page. Spark checks again and reports phones (`isLikelyMobilePhone`) as unsupported; its `onReady` sets the state. Spark reports its own errors with `alert()`, so a rejected check is stopped before it reaches Spark.
+- If the answer is yes within 1 s, the engine creates the WebGL2 context itself, with three's default attributes plus `xrCompatible: true`. Entering VR then skips `makeXRCompatible`, which on a multi-GPU machine can lose the context. A slower answer only loses this head start; the viewer never waits longer.
+
+**Button and status.**
+- The button is shown only when support is confirmed and a scene or its LOD is on screen. It is hidden while loading, after an error and while the context is lost. Once a session is starting or running, it stays, so the way out never disappears.
+- It is a real `<button>` after Fullscreen, named "View in VR", or "Exit VR" while presenting, with `aria-disabled` while starting.
+- A `role="status"` paragraph announces "Entering VR…", "Viewing in VR. Use the headset, or press Exit VR here, to leave.", "Left VR." and, on failure, "VR could not start. Check that the headset is connected and that the browser may use it, then try again." It is shown on the canvas, in place of the controls hint, while VR starts or runs and after a failure; "Left VR." is only read out. A new scene clears a stale message, and a new engine starts detection over.
+
+**Entering.**
+- The click calls `SparkXr.toggleXr()` synchronously, because a browser grants a session only to a user gesture. Just before, the viewer installs its VR loop with `renderer.setAnimationLoop`; until the session starts, the loop gets no `XRFrame` and draws nothing.
+- Spark requests the session (`local` reference space, framebuffer scale 0.5, `renderer.xr.enabled`) and hands it to three. three then runs the loop at the headset's frame rate and stops its window loop.
+- Spark logs every failure (refused, no device, a lost context) with `console.error` and resolves. The viewer reads "no `sessionstart` by the time `toggleXr` resolves" as a failure: it ends any session that was granted anyway, clears the loop and shows the failure.
+
+**In VR.**
+- The headset drives its own camera inside a rig group. On `sessionstart` the rig is placed at the desktop camera, level, facing the orbit target (`vrStartYaw`); `local` space puts the head at the rig's origin.
+- The rig is never scaled, because SparkRenderer ignores a camera parent's scale, so the scene is seen at its reconstruction scale. Each frame copies the desktop camera's near and far planes, which `place()` sets for the scene.
+- The desktop camera and OrbitControls are not touched. While presenting, on-demand desktop renders and resizes are skipped, because three sizes the canvas for the headset.
+- **Controls** are Spark's default mapping with `moveDirection`, so movement follows the head's heading but stays level:
+
+  | Input | Action |
+  |---|---|
+  | Left thumbstick | Move. Speed is a quarter of the desktop framing distance per second (`vrMoveSpeed`), since a reconstruction has no fixed scale. |
+  | Left trigger / left grip | Up / down |
+  | Right thumbstick (left-right) | Smooth turn, 4 rad/s, about the head |
+  | Right trigger / right grip | Move ×5 / ×0.2 |
+
+  Hand tracking is not requested, and tracked hands give no locomotion, so a hands-only headset (Vision Pro) gets head-tracked viewing. If controller input throws, one warning is logged and head tracking carries on.
+
+**Leaving.**
+- A session ends on any of these:
+  - Exit VR.
+  - The headset's own exit.
+  - The session becoming `visible-blurred`, for example the Quest system menu. Spark ends it.
+  - A new scene, including a Studio preview update.
+  - A scene that fails to load.
+  - Unmount, or an engine rebuild.
+  - A lost WebGL context. The lost-context UI follows, and the rebuilt engine starts without a session.
+- Exit while the session is still starting ends it the moment it starts.
+- On `sessionend`, three restores the canvas size and pixel ratio it saved, then restarts its window loop. The viewer clears that loop, because the desktop renders on demand. It sets the pixel ratio and size again, for a window resized meanwhile or a session that ended during setup, and renders the desktop view as it was. Keyboard control never changed.
+- Disposal ends the session while the context still exists and removes the viewer's `sessionstart`/`sessionend` listeners. `renderer.dispose()` removes three's, so a session that ends late restarts no loop.
+
+**A LOD swap during VR** (§7.13) replaces the mesh on the same renderer and scene, within the same load. The session continues and the rig stays where it is. The desktop camera may be reframed, and the next VR frame uses the full scene's near and far planes.
+
+**Embeds.** The Share panel's snippet allows `xr-spatial-tracking` (§7.9). An embed copied before S16 has no VR button until the host page adds it. The app sends no `Permissions-Policy` header, so the default allowlist (`self`) applies to the page and embed.
+
+**Verified** without a headset:
+- Unit tests for detection and the state machine.
+- The stubbed browser test.
+- `npm run build`.
+
+The session code follows three 0.186 and Spark 2.3 as read from their source. It has **not** been run on a headset.
+
+**Not built.**
+- Snap turn and teleport.
+- Locomotion with tracked hands.
+- `immersive-ar`.
+- Scaling the scene to room size.
+- Phone VR. Spark turns phones down, so phones show no button.
+- A framebuffer scale above Spark's 0.5.
 
 ## 8. Client-side preparation (S6, S9; R1.3, R1.4, R1.6)
 
