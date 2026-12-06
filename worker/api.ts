@@ -3,6 +3,7 @@ import {
   isVideo, validateVideoManifest, videoPartBytes, videoParts, VIDEO_PART_BYTES, VIDEO_TYPES,
 } from "../lib/validation";
 import { handleOwnerShares } from "./share"; // S8
+import { handleMetrics } from "./metrics"; // S15
 
 export interface ApiEnv {
   DB: D1Database;
@@ -818,6 +819,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       const health = await env.DB.prepare("SELECT last_seen FROM worker_health WHERE id='gpu'").first<{ last_seen: number }>();
       return json({ storage: true, processor: Boolean(env.WORKER_TOKEN && health && now - health.last_seen < 90_000) });
     }
+    if (path[1] === "metrics" && path.length === 2) return await handleMetrics(request, env, owner!, url, now); // S15
     if (path[1] !== "captures") fail("Not found.", 404);
     if (path.length === 2 && request.method === "GET") {
       // S7: a capture being deleted is hidden.

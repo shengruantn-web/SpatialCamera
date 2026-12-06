@@ -31,6 +31,12 @@ const localBindingConfig = {
         },
       ]
     : [],
+  // S15: Workers Rate Limiting binding for the public share routes (worker/share.ts, spec §7.9): 120
+  // requests per client IP per 60 s. namespace_id is an arbitrary positive integer, unique within the
+  // Cloudflare account. Without this binding (or if it throws) share.ts falls back to its per-isolate limiter.
+  ratelimits: [
+    { name: "SHARE_LIMITER", namespace_id: "1001", simple: { limit: 120, period: 60 as const } },
+  ],
 };
 
 export default defineConfig({

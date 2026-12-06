@@ -2,7 +2,7 @@
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
 import { handleApi, handleScheduled } from "./api";
-import { handleSharePublic, isSharePath } from "./share"; // S8
+import { handleSharePublic, isSharePath, type RateLimiter } from "./share"; // S8, S15
 import { refuseFraming } from "./framing"; // S8 review
 
 interface Env {
@@ -12,6 +12,7 @@ interface Env {
   WORKER_TOKEN?: string;
   LOCAL_DEV?: string;
   SHARE_RATE_LIMIT?: string; // S8: public share requests per IP per minute, per isolate
+  SHARE_LIMITER?: RateLimiter; // S15: Workers Rate Limiting binding for the public share routes (optional)
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {

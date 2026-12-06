@@ -9,9 +9,16 @@
  */
 import { legacyResultKey, publishedSpzKey, type ApiEnv } from "./api";
 
+/** A Workers Rate Limiting binding (`ratelimits` in the Wrangler config). */
+export interface RateLimiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface ShareEnv extends ApiEnv {
-  /** Public requests per client IP per minute, per isolate (default DEFAULT_SHARE_RATE_LIMIT). */
+  /** Public requests per client IP per minute, per isolate (default DEFAULT_SHARE_RATE_LIMIT). Unused while SHARE_LIMITER works. */
   SHARE_RATE_LIMIT?: string;
+  /** S15: when bound, public requests are limited by this binding instead of the per-isolate window (spec §7.9). */
+  SHARE_LIMITER?: RateLimiter;
 }
 
 /** Active (unrevoked) links one capture may have at a time. */
@@ -105,10 +112,17 @@ export async function handleOwnerShares(request: Request, env: ApiEnv, capture: 
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Best-effort rate limiter for the public routes.
+// Rate limiting for the public routes, keyed on the client IP (`CF-Connecting-IP`).
 //
-// There is no rate-limiting binding in this deployment, so this is a fixed one-minute window per client
-// IP (`CF-Connecting-IP`) held in module memory. Limits, stated plainly:
+// S15: when the deployment binds a Workers Rate Limiting namespace as `SHARE_LIMITER` (README, Sharing
+// deploy notes), it decides: its counters are shared by the isolates of a Cloudflare location, and its
+// limit and period come from the binding's config (`SHARE_RATE_LIMIT` is then unused). It reports no reset
+// time, so a refusal answers Retry-After: 60, the longest period it supports. If the binding throws, the
+// request fails open to the per-isolate window below (logged once per isolate): a broken limiter must not
+// take the share links down with it.
+//
+// Without the binding, or when it throws, the fallback is a fixed one-minute window per client IP held in
+// module memory. Limits, stated plainly:
 // - It is per isolate. Cloudflare runs many isolates across many locations, so the effective global limit
 //   is the per-isolate limit times however many isolates a client's requests happen to reach; an isolate
 //   that is evicted forgets its counts.
@@ -116,7 +130,7 @@ export async function handleOwnerShares(request: Request, env: ApiEnv, capture: 
 // - Memory is bounded at MAX_TRACKED_CLIENTS windows; past that the oldest windows are forgotten early.
 // It stops a single client hammering one isolate (scraping, accidental refresh loops) and keeps D1 and R2
 // load per isolate bounded. Token guessing is not what it protects against: a 128-bit token cannot be
-// guessed. Replace it with a Workers Rate Limiting binding or a WAF rule when one is available.
+// guessed. Production should bind SHARE_LIMITER (or put a WAF rate-limiting rule on `/s/*`).
 //
 // A request without `CF-Connecting-IP` is not rate-limited (logged once per isolate). Cloudflare's edge
 // sets that header on every request it proxies, so it is missing only off the edge (local dev, tests,
@@ -132,6 +146,9 @@ const RATE_WINDOW_MS = 60_000;
 const MAX_TRACKED_CLIENTS = 10_000;
 const windows = new Map<string, { start: number; count: number }>();
 let warnedNoClientIp = false;
+let warnedLimiterFailed = false;
+/** Seconds a client refused by SHARE_LIMITER is told to wait: the binding's longest period. */
+const LIMITER_RETRY_AFTER = 60;
 
 /** Counts one request; returns 0 when allowed, otherwise the seconds until the client's window resets. */
 export function takeRateLimit(client: string, limit: number, now = Date.now()) {
@@ -149,6 +166,22 @@ export function takeRateLimit(client: string, limit: number, now = Date.now()) {
   if (entry.count >= limit) return Math.max(1, Math.ceil((entry.start + RATE_WINDOW_MS - now) / 1000));
   entry.count++;
   return 0;
+}
+
+/** 0 when the request may proceed, otherwise its Retry-After in seconds. */
+async function rateLimitRetryAfter(env: ShareEnv, client: string, limit: number): Promise<number> {
+  if (env.SHARE_LIMITER) {
+    try {
+      const { success } = await env.SHARE_LIMITER.limit({ key: client });
+      return success ? 0 : LIMITER_RETRY_AFTER;
+    } catch (error) {
+      if (!warnedLimiterFailed) {
+        warnedLimiterFailed = true;
+        console.error("share links: SHARE_LIMITER failed; falling back to the per-isolate limiter", error);
+      }
+    }
+  }
+  return takeRateLimit(client, limit);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -282,7 +315,7 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
     warnedNoClientIp = true;
     console.warn("share links: request without CF-Connecting-IP; public share routes are not rate-limited for such requests");
   }
-  const retryAfter = client ? takeRateLimit(client, limit) : 0;
+  const retryAfter = client ? await rateLimitRetryAfter(env, client, limit) : 0;
   if (retryAfter) {
     return json({ error: "Too many requests. Try again shortly." }, 429, { ...BASE_HEADERS, "Retry-After": String(retryAfter), "Content-Security-Policy": DATA_CSP });
   }

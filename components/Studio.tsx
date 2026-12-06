@@ -13,6 +13,7 @@ import { useDropGuard } from "./useDropGuard"; // S6 capture prep
 import SharePanel from "./SharePanel"; // S8 share links
 import CameraEntry from "./CameraEntry"; // S9 phone camera
 import { VideoPanel } from "./VideoUpload"; // S10 video captures
+import CaptureStats from "./CaptureStats"; // S15 capture metrics
 
 const sample: SceneSource = { url: "https://sparkjs.dev/assets/splats/butterfly.spz", name: "The butterfly", sample: true };
 type Selected = { file: File; url: string };
@@ -359,7 +360,7 @@ export default function Studio() {
               <button className="icon-button delete-button" aria-label={`Delete ${c.name}`} title={locked || "Delete"} aria-disabled={locked ? true : undefined} aria-describedby={locked ? `lock-${c.id}` : undefined} onClick={e => openManage("delete", c, e.currentTarget)}><Trash2 size={15} /></button>
             </div>
           </div>;
-        })}</div>}</section>}
+        })}</div>}{captures.length > 0 && <CaptureStats captures={captures} /> /* S15 */}</section>}
       <footer><span><Scan size={14} /> CAPTURE SOMETHING REAL.</span><span>Photos in. A little world out.<span className="footer-dot">·</span>Spatial Camera Lab<span className="footer-dot">·</span><a href="/third-party-notices.txt">Open-source notices</a>{/* S6: LGPL notice for the HEIC decoder */}</span></footer>
     </main>
     <dialog ref={guideRef} onCancel={() => setGuide(false)} onClick={e => { if (e.target === e.currentTarget) setGuide(false); }}><div className="guide"><button className="dialog-close icon-button" aria-label="Close capture guide" onClick={() => setGuide(false)}><X size={20} /></button><div className="eyebrow">A BETTER CAPTURE, A BETTER WORLD</div><h2>Take the long way <em>around.</em></h2><p>A good splat starts with photos that tell the whole story.</p><div className="guide-steps">{[

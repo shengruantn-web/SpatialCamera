@@ -16,6 +16,7 @@ A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the 
 - Interactive splat viewing, orbit/pan/zoom, rotation, reset, and fullscreen. The scene also works from the keyboard: Tab to it, then arrow keys orbit, Shift+arrows pan, + and − zoom, and Home resets the view. Finished captures stream as compressed SPZ (about 7× smaller than the PLY) with real download progress, and the full-precision PLY stays available as a download. One WebGL context is reused across scenes.
 - Status polling backs off from 2 s to 20 s while nothing changes, resets on any change or action, and stops once no capture is processing.
 - Read-only share links and embeds for finished captures (S8). See "Sharing" below.
+- Your capture stats (S15): the library shows your success rate, time to a refined result, alignment ratio and delivered size next to the PRD targets. See "Capture stats" below.
 - Local PLY/SPZ/SPLAT/KSPLAT viewing without uploading the file.
 - A separately attributed Spark sample scene. The sample is not a reconstruction of uploaded photos.
 
@@ -69,14 +70,36 @@ Open **Share** under a finished capture to create a read-only link (ADR-0010, sp
 - Viewers get the compact SPZ (or the PLY if the capture has no SPZ). The full PLY download is off unless you tick "Allow PLY download" for that link. Photos are never shared.
 - Each link shows its page views. Revoking a link stops it on the next request, cached scene bytes included. A scene someone already has open stays on their screen until they reload.
 - Reprocessing a capture pauses its links (404) until it is `ready` again; then they show the new result. Revoke them first if you do not want that.
-- Up to 20 active links per capture. Public routes are rate-limited per IP (best effort, per isolate; `SHARE_RATE_LIMIT`, default 120 per minute). A request without `CF-Connecting-IP` is not limited (logged once per isolate), so one header-less client cannot lock out the others.
+- Up to 20 active links per capture. Public routes are rate-limited per IP: 120 requests a minute through the `SHARE_LIMITER` rate-limiting binding, or, without it, a best-effort per-isolate limit (`SHARE_RATE_LIMIT`, default 120 per minute). A request without `CF-Connecting-IP` is not limited (logged once per isolate), so one header-less client cannot lock out the others.
 
 Deploy notes for sharing:
 
 - The hosting gateway must let anonymous requests reach `/s/*` **only**. `/api/*` and the owner pages stay behind sign-in.
 - The gateway must strip or overwrite `oai-authenticated-user-email` on every request, anonymous `/s/*` requests included, so no visitor can send their own.
 - The gateway must forward the real client IP as `CF-Connecting-IP`. If it sends its own address, all visitors share one rate-limit budget.
-- The built-in limiter is per isolate. For production, add a Workers Rate Limiting binding or a WAF rate-limiting rule on `/s/*`.
+- `vite.config.ts` declares a [Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) binding, `SHARE_LIMITER` (120 requests per 60 s per client IP), and the build writes it into `dist/server/wrangler.json`. Its counts are shared across isolates in each Cloudflare location. `namespace_id` must be a positive integer that no other limiter in the account uses; change `1001` if it clashes. To set it by hand in a `wrangler.toml` instead:
+
+  ```toml
+  [[ratelimits]]
+  name = "SHARE_LIMITER"
+  namespace_id = "1001"
+  simple = { limit = 120, period = 60 }
+  ```
+
+  If the host does not support the binding, remove the `ratelimits` entry. `worker/share.ts` then falls back to its per-isolate limiter, as it also does if the binding throws (logged once per isolate). A WAF rate-limiting rule on `/s/*` is the other option.
+
+## Capture stats
+
+Under **My captures**, "Your capture stats" compares your own captures with the PRD §5 targets (`GET /api/metrics`, spec [§2](docs/specs/capture-pipeline.md)):
+
+| Measure | Target | How it is measured |
+|---|---|---|
+| Success rate | ≥ 80% | ready ÷ (ready + failed); captures still in progress do not count |
+| Time to refined result | < 20 min median | upload complete (queued) to refined result stored (ready); the target assumes a 24 GB GPU |
+| Alignment ratio | ≥ 90% median | registered ÷ submitted photos, as the GPU worker reports it |
+| Delivered size | < 15 MB median | the SPZ the viewer loads, or the PLY when there is no SPZ |
+
+It also shows how long the aligning and training stages take (no target). A figure is only judged once it has 5 samples, and until 5 captures have finished the panel shows only how many have. Each capture counts once, with its latest attempt, and deleted captures drop out. The stats come from your latest 1000 captures; `?days=1…365` narrows the window. Time to a first preview is not measured yet.
 
 ## Local development
 
