@@ -545,8 +545,6 @@ Any failure in steps 2–4 is logged ("the saved alignment is unusable (…)" or
 - The Nerfstudio path is covered by unit tests with a mocked `ns-process-data`, but has not been run against real Nerfstudio (no CUDA host). If `--skip-colmap` rewrites `transforms.json` differently, the equality check fails and the worker aligns in full, so the cost is a wasted minute, not a wrong scene.
 - If deleting a replaced checkpoint fails, it is logged and the object stays under `{id}/checkpoints/` until the capture is deleted.
 
-## 8. Client-side preparation (S6, S9, S14; R1.3, R1.4, R1.6)
-
 ### 7.15 View in VR (S16, PRD R5.5)
 
 Where the browser can start an `immersive-vr` WebXR session, the viewer (Studio, share page and embed) offers **View in VR** through Spark's `SparkXr`. The pure parts (detection, the button's state machine, the start pose and speed) are in `lib/viewer-xr.ts`, tested by `tests/viewer-xr.test.mjs`. The session itself is in `components/SplatViewer.tsx`. `tests/browser/webxr.spec.ts` drives the button against a stubbed `navigator.xr`.
@@ -613,7 +611,7 @@ The session code follows three 0.186 and Spark 2.3 as read from their source. It
 - Phone VR. Spark turns phones down, so phones show no button.
 - A framebuffer scale above Spark's 0.5.
 
-## 8. Client-side preparation (S6, S9; R1.3, R1.4, R1.6)
+## 8. Client-side preparation (S6, S9, S14; R1.3, R1.4, R1.6)
 
 Everything here runs in the browser before upload. The server contract is unchanged: it accepts JPG/PNG only (§7.2).
 
