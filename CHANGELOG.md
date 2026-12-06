@@ -1,6 +1,38 @@
 # Changelog
 
-All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments (S0–S11) to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
+All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments (S0–S16) to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
+
+## 0.3.0 — 2026-12-07
+
+M5 release readiness: every PRD gap that software alone can close. Not yet tested on hardware this machine lacks (a CUDA GPU, a VR headset).
+
+### Added
+- **Progressive LOD**: the worker uploads a coarse `result.lod.spz` (≤ 50,000 splats, SH 0, under 1 MB on the S4 scene) before the SPZ; the Studio, share page and embed show it first as "a first look", then swap in the full scene in the same WebGL context, keeping the camera (S12, R4.3, ADR-0007).
+- **Retries reuse the alignment**: after a fresh alignment the worker saves a verified checkpoint of the sparse model; a retry of the same capture on the same backend and inputs skips COLMAP (about 6 minutes saved on the 64-photo set) and falls back to a full run on any mismatch (S13, R3.6).
+- **Overlap-gap warning**: consecutive photos that do not appear to overlap are named before upload, with a suggestion to take a few in between; warn-only (S14, R1.6).
+- **Camera EXIF in HEIC conversions**: make, model, focal length and capture time are copied into converted JPEGs so COLMAP keeps its focal prior; location is never copied (S14, R1.3).
+- **Capture stats**: owner `GET /api/metrics` (success rate, time to ready, stage durations, alignment ratio, delivered size) against the PRD §5 targets, shown under My captures (S15, X2).
+- **View in VR**: on browsers that support immersive VR, a button beside Fullscreen opens the scene in the headset through Spark's `SparkXr`, with controller movement (S16, R5.5).
+- **Browser tests in CI**: a `browser` job runs the Playwright suite against hermetic fixtures (S16, X3).
+
+### Changed
+- Share routes use a Workers Rate Limiting binding (`SHARE_LIMITER`, 120 per minute per IP) when one is bound, and the per-isolate limiter otherwise (S15, ADR-0010).
+- The share embed snippet allows `xr-spatial-tracking` (S16).
+- The Playwright Studio test no longer rewrites `public/screenshot.jpeg`; `UPDATE_SCREENSHOT=1 npm run test:browser` does (S16).
+
+### Database migrations
+`0007_lod_tier` (`lod_key`, `lod_bytes`) and `0008_stage_checkpoints` (five `checkpoint_*` columns) are schema-only `ALTER TABLE … ADD` migrations. Workers older than 0.3.0 keep working: they upload no LOD or checkpoint.
+
+### Deploy notes
+- Declare the `SHARE_LIMITER` rate-limiting binding with a `namespace_id` unique in the account (README, Sharing). If the host does not support the binding, remove it; the per-isolate limiter takes over.
+- Embeds copied before 0.3.0 lack `xr-spatial-tracking` and show no VR button until the snippet is copied again.
+
+### Known limitations
+- CUDA/Nerfstudio backend not validated end to end; checkpoint reuse on Nerfstudio is tested with mocks only; no Nerfstudio preview tier.
+- M0 exit (10 real captures on both backends) and the PRD §5 targets are not yet measured; time to first preview is not recorded.
+- View in VR has not been run on a headset; it is tested in Chromium with a stubbed session. A Quest system overlay ends the session, the scene shows at reconstruction scale, and there is no snap turn or teleport.
+- The overlap-gap check is calibrated on one dataset. Training is not checkpointed (R3.6 reuses alignment only). A scene under 50,000 splats still gets a LOD.
+- The ADR-0008 amendment and ADR-0007's LOD tier await owner acceptance.
 
 ## 0.2.0 — 2026-12-06
 

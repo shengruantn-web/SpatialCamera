@@ -1,6 +1,6 @@
 # Spec: Capture state machine and worker protocol
 
-**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12) S12 (progressive LOD, §7.13) and S13 (retries reuse the alignment, §7.14). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
+**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12), S12 (progressive LOD, §7.13), S13 (retries reuse the alignment, §7.14), S14 (overlap gaps and EXIF, §8), S15 (owner metrics and the share rate-limit binding, §2 and §7.9) and S16 (View in VR, §7.15). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
 **Related**: PRD R1.5, R2–R3, R3.6, R3.7, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0009
 
 ## 1. Capture states
