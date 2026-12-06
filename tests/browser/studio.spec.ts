@@ -1,10 +1,10 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, openStudio, SAMPLE_SCENE_URL, SAMPLE_FIXTURE_SPLATS, syntheticPly, updateScreenshot } from './fixtures';
 
-test('studio, viewer, guide, photo selection, and mobile layout', async ({ page }) => {
+test('studio, viewer, guide, photo selection, and mobile layout', async ({ page, network }) => {
   test.setTimeout(120_000);
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('/');
+  await openStudio(page);
   await expect(page.getByRole('heading', { name: 'Places worth keeping.' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Create 3D splat' })).toBeDisabled();
   await expect(page.getByText('Processor not connected', { exact: false })).toBeVisible();
@@ -20,7 +20,13 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page 
   await expect(page.getByRole('button', { name: 'Pause rotation' })).toBeVisible();
   await page.getByRole('button', { name: 'Pause rotation' }).click({ force: true });
   await page.getByRole('button', { name: 'Reset view' }).click({ force: true });
-  await page.screenshot({ path: 'public/screenshot.jpeg', type: 'jpeg', quality: 90 });
+  if (!updateScreenshot) {
+    // The viewer decoded and shows the local fixture, not the remote sample.
+    await expect(page.getByText(`${SAMPLE_FIXTURE_SPLATS / 1000}k splats`)).toBeVisible();
+    expect(network.stubbed).toContain(SAMPLE_SCENE_URL);
+  }
+  // Only UPDATE_SCREENSHOT=1 (real sample and fonts) replaces the tracked canonical preview.
+  await page.screenshot({ path: updateScreenshot ? 'public/screenshot.jpeg' : 'test-results/desktop.jpeg', type: 'jpeg', quality: 90 });
   const png = Buffer.from(await page.evaluate(() => {
     const canvas = document.createElement('canvas'); canvas.width = 32; canvas.height = 32;
     const context = canvas.getContext('2d')!; context.fillStyle = '#74856a'; context.fillRect(0, 0, 32, 32);
@@ -40,27 +46,12 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page 
   expect(errors).toEqual([]);
 });
 
-/** A small, asymmetric Gaussian PLY, so a keyboard test does not depend on the remote sample scene. */
-function syntheticPly(count: number) {
-  const names = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
-  const body = new Float32Array(count * names.length);
-  let state = 7;
-  const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
-  for (let i = 0; i < count; i++) {
-    const arm = i % 3; // three coloured clusters at different places, so any turn changes the picture
-    const row = [arm * 2 - 2 + next() * 0.6, next() * 0.6 + arm * 0.5, next() * 0.6, arm === 0 ? 1.5 : -1, arm === 1 ? 1.5 : -1, arm === 2 ? 1.5 : -1, 4, -3.5, -3.5, -3.5, 1, 0, 0, 0];
-    body.set(row, i * names.length);
-  }
-  const header = `ply\nformat binary_little_endian 1.0\nelement vertex ${count}\n${names.map(name => `property float ${name}\n`).join('')}end_header\n`;
-  return Buffer.concat([Buffer.from(header, 'ascii'), Buffer.from(body.buffer)]);
-}
-
 test('the viewer can be orbited, zoomed and reset from the keyboard (R4.4)', async ({ page }) => {
   test.setTimeout(120_000);
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('/');
-  // The sample scene's canvas exists once the page has hydrated (the sample itself may not load offline).
+  await openStudio(page);
+  // The sample scene's canvas exists once the page has hydrated.
   await expect(page.getByRole('application', { name: /Interactive 3D scene/ })).toBeAttached({ timeout: 30000 });
   await page.getByLabel('Open an existing splat').setInputFiles({ name: 'keyboard.ply', mimeType: 'application/octet-stream', buffer: syntheticPly(3000) });
   const canvas = page.getByRole('application', { name: 'Interactive 3D scene: keyboard' });

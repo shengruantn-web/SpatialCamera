@@ -33,6 +33,35 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  # Playwright against the dev server (`npm run dev`, which first applies the D1 migrations to a fresh
+  # local database). The tests serve the sample scene and fonts themselves and fail on any other request
+  # leaving localhost (tests/browser/fixtures.ts), so this job does not depend on outside hosts.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      # The tests act as the signed-in owner, which the API allows only with LOCAL_DEV on a localhost origin.
+      - name: Configure the local dev server
+        run: echo 'LOCAL_DEV="true"' > .dev.vars
+      - run: npm run test:browser
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 10

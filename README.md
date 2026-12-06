@@ -108,7 +108,7 @@ Node 22.13+ required (Node 24 recommended).
 
 ```sh
 npm install
-npm run dev -- --host 127.0.0.1 --port 3000   # predev applies pending drizzle/ migrations to the local D1 first
+npm run dev -- --hostname 127.0.0.1 --port 3000   # predev applies pending drizzle/ migrations to the local D1 first
 ```
 
 The Cloudflare development environment persists D1/R2 data under `.wrangler/`. `.dev.vars` supplies Worker bindings locally; `.env.example` documents the same keys. For a fresh checkout create `.dev.vars` with `LOCAL_DEV="true"` and optionally `WORKER_TOKEN="your-strong-random-token"`. The checked-in example token is empty. Never set LOCAL_DEV on a hosted site. Hosted requests require the trusted Sites `oai-authenticated-user-email` header.
@@ -120,7 +120,7 @@ npm run build
 npm test
 ```
 
-API integration tests run in an isolated, temporary Miniflare environment. `npm test` also round-trips the worker's SPZ encoder through Spark's decoder; that test needs `python3` with numpy and is skipped without it. Browser tests use `npx playwright test` and automatically start the development server; use `PLAYWRIGHT_CHANNEL=chrome npx playwright test` for an installed Chrome browser. The canonical desktop preview is saved to `public/screenshot.jpeg`, and additional test screenshots go to the ignored test-results directory.
+API integration tests run in an isolated, temporary Miniflare environment. `npm test` also round-trips the worker's SPZ encoder through Spark's decoder; that test needs `python3` with numpy and is skipped without it. Browser tests run with `npm run test:browser` (Playwright; install its browser once with `npx playwright install chromium`, or set `PLAYWRIGHT_CHANNEL=chrome` to use an installed Chrome). They need `.dev.vars` with `LOCAL_DEV="true"` and start the development server themselves, reusing one you already run on port 3000; `PLAYWRIGHT_PORT=3116 npm run test:browser` starts a separate server on that port instead and fails if the port is taken. The tests never leave localhost: the sample scene is served from `tests/fixtures/sample-scene.spz`, the Google Fonts stylesheet is answered empty, and any other outside request fails the test. Their screenshots go to the ignored test-results directory. `UPDATE_SCREENSHOT=1 npm run test:browser` loads the real sample scene and fonts from the network and refreshes the canonical desktop preview, `public/screenshot.jpeg`. CI runs the same suite in the `browser` job and uploads the Playwright report when it fails.
 
 ## GPU worker
 
