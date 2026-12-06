@@ -3,6 +3,9 @@
 Steps: normalise EXIF orientation, SIFT extraction, matching (exhaustive for small
 sets, sequential with an exhaustive fallback for mid-sized ones), incremental mapping,
 gravity alignment (world up = +Z, the frame the viewer expects), undistortion.
+
+With --reuse CHECKPOINT (S13, spec §7.14) the sparse model comes from a verified alignment
+checkpoint of the same inputs instead: only normalisation and undistortion run.
 """
 import argparse
 import json
@@ -281,19 +284,61 @@ def align(photos, output, max_resolution, threads=None):
     if model.num_points3D() == 0:
         raise RuntimeError("Alignment produced no 3D points.")
     gravity = gravity_align(model)
-    model.write(str(sparse / str(model_id)))
-    undistort = pycolmap.UndistortCameraOptions()
-    undistort.max_image_size = max_resolution
-    pycolmap.undistort_images(str(output / "undistorted"), str(sparse / str(model_id)), str(images),
-                              undistort_options=undistort)
+    model_dir = sparse / str(model_id)
+    model.write(str(model_dir))
+    undistort_photos(output, model_dir, images, max_resolution)
     (output / "alignment.json").write_text(json.dumps({
         "registered": registered, "total": total, "points": model.num_points3D(),
         "matcher": matcher, "retry_registered": retry_registered, "threads": threads,
         "exif_rotated": rotated, "skipped": skipped, "gravity": gravity,
+        # S13: the gravity-aligned model the worker checkpoints, relative to `output`.
+        "model": model_dir.relative_to(output).as_posix(),
     }))
     print(f"Aligned {registered}/{total} photos with {model.num_points3D()} points "
           f"({matcher} matching, {threads} threads, {rotated} photos EXIF-rotated, "
           f"{skipped} unreadable files skipped).", flush=True)
+
+
+def undistort_photos(output, model_dir, images, max_resolution):
+    import pycolmap
+
+    undistort = pycolmap.UndistortCameraOptions()
+    undistort.max_image_size = max_resolution
+    pycolmap.undistort_images(str(output / "undistorted"), str(model_dir), str(images),
+                              undistort_options=undistort)
+
+
+def reuse(photos, output, checkpoint, max_resolution):
+    """S13: rebuilds Brush's inputs from a restored checkpoint's model, skipping extraction, matching and mapping.
+
+    The worker has already matched the checkpoint to these exact input frames, backend and version
+    (which includes --max-resolution). This re-checks the model against the normalised photos and
+    the same registration gates as align(); any failure exits non-zero and the worker aligns afresh."""
+    import pycolmap
+
+    output.mkdir(parents=True, exist_ok=True)
+    images = output / "images"
+    rotated, skipped = normalise_photos(photos, images)
+    names = {path.name for path in list_photos(images)}
+    total = len(names)
+    model = pycolmap.Reconstruction(str(checkpoint / "model"))
+    registered = model.num_reg_images()
+    missing = sorted(image.name for image in model.images.values() if image.name not in names)
+    if missing:
+        raise RuntimeError(f"The checkpoint's model names {len(missing)} photos that are not in this capture.")
+    if registered < max(8, math.ceil(total * 0.6)):
+        raise RuntimeError(f"The checkpoint's model aligns only {registered}/{total} photos.")
+    if model.num_points3D() == 0:
+        raise RuntimeError("The checkpoint's model has no 3D points.")
+    undistort_photos(output, checkpoint / "model", images, max_resolution)
+    previous = json.loads((checkpoint / "alignment.json").read_text())
+    (output / "alignment.json").write_text(json.dumps({
+        "registered": registered, "total": total, "points": model.num_points3D(),
+        "matcher": previous.get("matcher"), "gravity": previous.get("gravity"),
+        "exif_rotated": rotated, "skipped": skipped, "reused": True,
+    }))
+    print(f"Reused the checkpoint's alignment of {registered}/{total} photos with {model.num_points3D()} points "
+          f"({rotated} photos EXIF-rotated, {skipped} unreadable files skipped).", flush=True)
 
 
 if __name__ == "__main__":
@@ -301,5 +346,10 @@ if __name__ == "__main__":
     parser.add_argument("photos", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--max-resolution", type=int, default=1200)
+    parser.add_argument("--reuse", type=Path, metavar="CHECKPOINT",
+                        help="S13: a restored checkpoint directory (model/*.bin, alignment.json) to undistort from")
     args = parser.parse_args()
-    align(args.photos, args.output, args.max_resolution)
+    if args.reuse:
+        reuse(args.photos, args.output, args.reuse, args.max_resolution)
+    else:
+        align(args.photos, args.output, args.max_resolution)

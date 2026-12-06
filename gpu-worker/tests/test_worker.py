@@ -1566,5 +1566,397 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
             self.assertIn(message, stderr.getvalue())
 
+
+class CheckpointTests(unittest.TestCase):
+    """S13 (PRD R3.6, spec §7.14): a retry reuses a verified alignment checkpoint instead of running COLMAP."""
+
+    VERSION = "mac-colmap-1@1200+pycolmap3.13.0"
+    PHOTOS = [f"photo {index}".encode() for index in range(10)]
+    RESTORED = ["alignment.json", "manifest.json", "model/cameras.bin", "model/images.bin", "model/points3D.bin"]
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.checkpoint = worker.load_checkpoint()
+        self.version, self.attempts = self.VERSION, 0
+        self.events, self.stages, self.uploads, self.full_alignments = [], [], {}, []
+        self.served, self.get_code, self.put_code = b"", None, 200
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.output = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stack.enter_context(mock.patch.object(worker.sys, "platform", "linux"))
+        self.stack.enter_context(mock.patch.object(worker.tempfile, "mkdtemp", side_effect=self.mkdtemp))
+        self.stack.enter_context(mock.patch.object(worker, "load_spz", return_value=mock.Mock(convert=PreviewTests.convert)))
+        self.stack.enter_context(mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}))
+        self.stack.enter_context(mock.patch.object(worker.urllib.request, "urlopen", side_effect=self.urlopen))
+        self.client = self.make_client("brush")
+        self.inputs = self.digest(self.PHOTOS)
+        self.job = {"id": "capture", "lease": "lease", "status": "aligning", "source_kind": "photos",
+                    "images": [{"id": index, "name": f"{index}.jpg", "mime": "image/jpeg"} for index in range(10)],
+                    "checkpoint": None}
+
+    def make_client(self, backend):
+        client = worker.Worker("http://localhost", "t" * 32, 7000, backend=backend, retry_delays=(0.01,) * 4,
+                               recovery_dir=self.root / "recovered")
+        self.stack.enter_context(mock.patch.object(client, "checkpoint_version", side_effect=lambda: self.version))
+        return client
+
+    def mkdtemp(self, **kwargs):
+        self.attempts += 1  # one fresh working directory per attempt, as on a real host
+        job = self.root / f"attempt{self.attempts}"
+        job.mkdir()
+        return str(job)
+
+    def digest(self, contents):
+        photos = self.root / f"inputs{len(list(self.root.glob('inputs*')))}"
+        photos.mkdir()
+        for index, content in enumerate(contents):
+            (photos / f"frame_{index:05d}.jpg").write_bytes(content)
+        return self.checkpoint.inputs_digest(photos)
+
+    def advertise(self, archive, **overrides):
+        self.served = archive
+        self.job["checkpoint"] = {"backend": self.client.backend, "version": self.version, "inputs": self.inputs,
+                                  "bytes": len(archive), **overrides}
+
+    def requests(self):
+        return [event[:2] for event in self.events]
+
+    def urlopen(self, request, timeout):
+        method, url = request.get_method(), request.full_url
+        name = url.rsplit("/", 1)[1]
+        if method == "PATCH":
+            body = json.loads(request.data)
+            self.events.append(("PATCH", body["status"], body.get("metrics"), body.get("error")))
+        elif method == "PUT":
+            data = request.data.read()
+            self.events.append(("PUT", name))
+            if name == "checkpoint":
+                self.uploads = {"data": data, **{key.lower(): value for key, value in request.header_items()
+                                                 if key.lower().startswith("x-checkpoint-")}}
+                if self.put_code != 200:
+                    raise urllib.error.HTTPError(url, self.put_code, "rejected", {}, io.BytesIO())
+        elif name == "checkpoint":
+            self.events.append(("GET", "checkpoint"))
+            if self.get_code:
+                raise urllib.error.HTTPError(url, self.get_code, "rejected", {}, io.BytesIO())
+            return io.BytesIO(self.served)
+        elif "/images/" in url:
+            return io.BytesIO(self.PHOTOS[int(name)])
+        elif name == "video":
+            return io.BytesIO(b"\0\0\0\x20")
+        return io.BytesIO(b"{}")
+
+    @staticmethod
+    def write_model(model):
+        model.mkdir(parents=True)
+        for name in ("cameras.bin", "images.bin", "points3D.bin"):
+            (model / name).write_bytes(name.encode() * 8)
+
+    @staticmethod
+    def transforms(registered, drift=0.0):
+        return {"camera_model": "OPENCV", "frames": [
+            {"file_path": f"images/frame_{index + 1:05d}.jpg", "transform_matrix": [[1.0, drift], [0.0, 1.0]]}
+            for index in range(registered)]}
+
+    def stage(self, registered=9, reuse_error=None, drift=0.0):
+        def run(command, log_path, stage, lost, **kwargs):
+            base = log_path.parent
+            self.stages.append((stage, list(command)))
+            # What an alignment starts from: restored files, a partial dataset, or nothing.
+            leftovers = sorted(path.name for path in base.iterdir()
+                               if path.name.startswith("checkpoint") or path.name == "dataset")
+            if Path(command[1]).name == "video_frames.py":
+                photos = Path(command[3])
+                for index, content in enumerate(self.video_frames):
+                    (photos / f"frame_{index:05d}.jpg").write_bytes(content)
+                Path(command[command.index("--report") + 1]).write_text(json.dumps({"selected": len(self.video_frames)}))
+            elif command[0] == "ns-process-data":
+                data = Path(command[command.index("--data") + 1])
+                dataset = Path(command[command.index("--output-dir") + 1])
+                reuse = "--skip-colmap" in command
+                if reuse:
+                    self.links = {link.name: os.readlink(link) for link in data.iterdir()}
+                    self.copied = sorted(path.name for path in (dataset / "colmap/sparse/0").iterdir())
+                else:
+                    self.full_alignments.append(leftovers)
+                    self.write_model(dataset / "colmap/sparse/0")
+                (dataset / "transforms.json").write_text(json.dumps(self.transforms(registered, drift if reuse else 0.0)))
+            elif stage == "aligning":  # mac_pipeline.py
+                dataset = Path(command[3])
+                if "--reuse" in command:
+                    restored = Path(command[command.index("--reuse") + 1])
+                    self.reuse_seen = (restored.relative_to(base).as_posix(), leftovers,
+                                       sorted(path.relative_to(restored).as_posix()
+                                              for path in restored.rglob("*") if path.is_file()))
+                    (dataset / "undistorted").mkdir(parents=True)
+                    if reuse_error:
+                        raise RuntimeError(reuse_error)
+                    (dataset / "alignment.json").write_text(json.dumps({"registered": registered, "total": 10, "reused": True}))
+                else:
+                    self.full_alignments.append(leftovers)
+                    self.write_model(dataset / "sparse/0")
+                    (dataset / "undistorted").mkdir()
+                    (dataset / "alignment.json").write_text(json.dumps({"registered": registered, "total": 10, "model": "sparse/0"}))
+            elif command[0] == "ns-train":
+                (base / "outputs").mkdir()
+                (base / "outputs/config.yml").write_text("checkpoint")
+            else:
+                (base / "export").mkdir(exist_ok=True)
+                (base / "export/result.ply").write_bytes(ply_bytes())
+        return run
+
+    def process(self, **stage):
+        self.events.clear(), self.stages.clear(), self.full_alignments.clear()
+        self.reuse_seen = None
+        self.output.seek(0), self.output.truncate()
+        with mock.patch.object(self.client, "run", side_effect=self.stage(**stage)):
+            self.client.process(self.job)
+        return self.output.getvalue()
+
+    def first_attempt(self):
+        """A fresh alignment; returns the checkpoint it uploaded and clears the record of it."""
+        self.process()
+        archive = self.uploads.pop("data")
+        self.uploads.clear()
+        return archive
+
+    def test_a_fresh_alignment_uploads_a_checkpoint_while_training(self):
+        output = self.process()
+        self.assertIn("Completed capture capture", output)
+        self.assertEqual(self.full_alignments, [[]])
+        requests = self.requests()
+        self.assertNotIn(("GET", "checkpoint"), requests)
+        self.assertEqual(requests[requests.index(("PATCH", "training")):],
+                         [("PATCH", "training"), ("PUT", "checkpoint"), ("PATCH", "exporting"),
+                          ("PUT", "result.spz"), ("PUT", "result")])
+        self.assertEqual({key: value for key, value in self.uploads.items() if key != "data"},
+                         {"x-checkpoint-backend": "brush", "x-checkpoint-version": self.VERSION,
+                          "x-checkpoint-inputs": self.inputs})
+        self.assertIn(f"alignment checkpoint saved ({len(self.uploads['data'])} bytes).", output)
+        archive = self.root / "uploaded.tar.gz"
+        archive.write_bytes(self.uploads["data"])
+        manifest = self.checkpoint.restore(archive, self.root / "restored", backend="brush", version=self.VERSION,
+                                           inputs=self.inputs, frames=10)
+        self.assertEqual((manifest["registered"], manifest["frames"]), (9, 10))
+        self.assertEqual(sorted(path.relative_to(self.root / "restored").as_posix()
+                                for path in (self.root / "restored").rglob("*") if path.is_file()), self.RESTORED)
+        self.assertEqual(json.loads((self.root / "restored/alignment.json").read_text())["model"], "sparse/0")
+
+    def test_a_retry_restores_the_checkpoint_and_skips_colmap(self):
+        self.advertise(self.first_attempt())
+        output = self.process()
+        self.assertEqual(self.full_alignments, [])
+        (stage, command), = [entry for entry in self.stages if entry[0] == "aligning"]
+        self.assertEqual(command[command.index("--reuse") + 1], str(self.root / "attempt2/checkpoint"))
+        self.assertEqual(command[command.index("--max-resolution") + 1], "1200")
+        # The archive is gone before the cheap step runs; only the verified, restored files remain.
+        self.assertEqual(self.reuse_seen, ("checkpoint", ["checkpoint"], self.RESTORED))
+        requests = self.requests()
+        self.assertEqual(requests.count(("GET", "checkpoint")), 1)
+        self.assertNotIn(("PUT", "checkpoint"), requests)  # the saved alignment is already this one
+        self.assertNotIn("alignment checkpoint", output)
+        training = next(event for event in self.events if event[:2] == ("PATCH", "training"))
+        self.assertEqual(training[2], {"alignment_ratio": 0.9})
+        self.assertIn("reusing the saved alignment (9/10 frames).", output)
+        self.assertIn("Completed capture capture", output)
+        self.assertFalse((self.root / "attempt2").exists())
+
+    def test_a_checkpoint_from_other_inputs_or_another_pipeline_is_not_downloaded(self):
+        archive = self.first_attempt()
+        for override in ({"backend": "nerfstudio"}, {"version": "mac-colmap-1@1600+pycolmap3.13.0"},
+                         {"version": "mac-colmap-1@1200+pycolmap3.12.0"}, {"inputs": "0" * 64}):
+            with self.subTest(**override):
+                self.advertise(archive, **override)
+                self.uploads.clear()
+                output = self.process()
+                self.assertIn("made from other inputs or by another pipeline; aligning from scratch.", output)
+                self.assertNotIn(("GET", "checkpoint"), self.requests())
+                self.assertEqual(self.full_alignments, [[]])
+                self.assertEqual(self.uploads["x-checkpoint-inputs"], self.inputs)  # the fresh one replaces it
+                self.assertIn("Completed capture capture", output)
+
+    def test_an_unusable_checkpoint_falls_back_to_a_full_alignment(self):
+        archive = self.first_attempt()
+        foreign = self.root / "foreign"
+        self.write_model(foreign / "model")
+        (foreign / "alignment.json").write_text("{}")
+        self.checkpoint.pack(foreign / "checkpoint.tar.gz", backend="brush", version=self.VERSION, inputs="f" * 64,
+                             frames=10, registered=9, model=foreign / "model", metadata=foreign / "alignment.json")
+        cases = [
+            ("corrupt", b"\x1f\x8b" + bytes(98), {}, None, 1, "CheckpointError: corrupt archive"),
+            ("short", archive[:-10], {"bytes": len(archive)}, None, 1, "The checkpoint download was incomplete"),
+            ("long", archive + b"x", {"bytes": len(archive)}, None, 1, "The checkpoint download was incomplete"),
+            ("other inputs inside", (foreign / "checkpoint.tar.gz").read_bytes(), {}, None, 1,
+             "CheckpointError: inputs does not match this attempt"),
+            ("missing", archive, {}, 404, 1, "(HTTP 404)"),
+            ("server error", archive, {}, 503, 1, "(HTTP 503)"),
+            ("empty", archive, {"bytes": 0}, None, 0, "advertised size 0 is out of range"),
+            ("too large", archive, {"bytes": worker.MAX_CHECKPOINT_BYTES + 1}, None, 0, "is out of range"),
+            ("not a number", archive, {"bytes": "12"}, None, 0, "advertised size '12' is out of range"),
+        ]
+        for name, served, override, code, gets, reason in cases:
+            with self.subTest(name):
+                self.advertise(served, **override)
+                self.get_code = code
+                self.uploads.clear()
+                output = self.process()
+                self.assertIn("the saved alignment is unusable (", output)
+                self.assertIn(reason, output)
+                self.assertEqual(self.requests().count(("GET", "checkpoint")), gets)
+                self.assertEqual(self.full_alignments, [[]])  # nothing downloaded or restored is left behind
+                self.assertEqual(self.uploads["x-checkpoint-inputs"], self.inputs)
+                self.assertIn("Completed capture capture", output)
+
+    def test_a_failed_reuse_step_falls_back_to_a_full_alignment(self):
+        self.advertise(self.first_attempt())
+        output = self.process(reuse_error="Aligning failed. Try sharper photos with more overlap and a still subject.")
+        commands = [command for stage, command in self.stages if stage == "aligning"]
+        self.assertEqual(["--reuse" in command for command in commands], [True, False])
+        self.assertEqual(self.full_alignments, [["checkpoint"]])  # the partial dataset was removed first
+        self.assertIn("reusing the saved alignment failed (Aligning failed.", output)
+        self.assertEqual(self.uploads["x-checkpoint-inputs"], self.inputs)  # a fresh alignment replaces it
+        self.assertIn("Completed capture capture", output)
+
+    def test_a_lost_lease_while_downloading_the_checkpoint_fails_the_attempt(self):
+        archive = self.first_attempt()
+        for code in (401, 403, 409):
+            with self.subTest(code=code):
+                self.advertise(archive)
+                self.get_code = code
+                output = self.process()
+                self.assertEqual(self.stages, [])
+                self.assertEqual(self.events[-1], ("PATCH", "failed", None, "The processing lease was lost."))
+                self.assertIn("Capture capture failed: The processing lease was lost.", output)
+
+    def test_a_lost_lease_while_saving_the_checkpoint_fails_the_attempt(self):
+        self.put_code = 409
+        output = self.process()
+        self.assertEqual([stage for stage, _ in self.stages], ["aligning"])
+        self.assertEqual(self.events[-1], ("PATCH", "failed", None,
+                                           "Checkpoint upload aborted: HTTP 409; authorization or processing lease lost."))
+        self.assertNotIn(("PUT", "result"), self.requests())
+        self.assertNotIn("Completed capture", output)
+
+    def test_a_rejected_checkpoint_upload_is_logged_and_the_capture_completes(self):
+        for code, puts, reason in ((404, 1, "Checkpoint upload failed: HTTP 404."),
+                                   (413, 1, "Checkpoint upload failed: HTTP 413."),
+                                   (503, 3, "Checkpoint upload failed after 3 attempts (HTTP 503).")):
+            with self.subTest(code=code):
+                self.put_code = code
+                output = self.process()
+                self.assertEqual(self.requests().count(("PUT", "checkpoint")), puts)
+                self.assertIn(f"alignment checkpoint not saved (RuntimeError: {reason}); a retry will align again.", output)
+                self.assertIn("Completed capture capture", output)
+
+    def test_servers_without_checkpoints_and_unknown_aligners_skip_them(self):
+        del self.job["checkpoint"]  # a server that predates S13
+        output = self.process()
+        self.assertNotIn(("PUT", "checkpoint"), self.requests())
+        self.assertNotIn("checkpoint", output)
+        self.assertIn("Completed capture capture", output)
+
+        self.version = None
+        self.advertise(b"x" * 100)
+        output = self.process()
+        self.assertIn("aligner version unknown; alignment checkpoints are off.", output)
+        self.assertNotIn(("GET", "checkpoint"), self.requests())
+        self.assertNotIn(("PUT", "checkpoint"), self.requests())
+        self.assertEqual(self.full_alignments, [[]])
+        self.assertIn("Completed capture capture", output)
+
+    def test_video_frames_must_match_the_saved_alignment_byte_for_byte(self):
+        self.job = {"id": "capture", "lease": "lease", "status": "aligning", "source_kind": "video", "images": [],
+                    "video": {"bytes": 4, "mime": "video/quicktime"}, "checkpoint": None}
+        self.video_frames = [f"frame {index}".encode() for index in range(10)]
+        self.stack.enter_context(mock.patch.object(worker.shutil, "which", side_effect=lambda name: f"/found/{name}"))
+        archive = self.first_attempt()
+        inputs = self.digest(self.video_frames)
+        self.advertise(archive, inputs=inputs)
+
+        self.video_frames[4] = b"frame 4, re-extracted differently"
+        output = self.process()
+        self.assertIn("made from other inputs or by another pipeline", output)
+        self.assertNotIn(("GET", "checkpoint"), self.requests())
+        self.assertEqual(self.full_alignments, [[]])
+
+        self.video_frames[4] = b"frame 4"
+        output = self.process()
+        self.assertIn("reusing the saved alignment (9/10 frames).", output)
+        self.assertEqual(self.full_alignments, [])
+        self.assertIn("Completed capture capture", output)
+
+    def test_nerfstudio_saves_its_colmap_model_and_reuses_it_with_skip_colmap(self):
+        self.client, self.version = self.make_client("nerfstudio"), "ns-process-data-1+ns1.1.5"
+        archive = self.first_attempt()
+        unpacked = self.root / "unpacked"
+        (self.root / "nerfstudio.tar.gz").write_bytes(archive)
+        manifest = self.checkpoint.restore(self.root / "nerfstudio.tar.gz", unpacked, backend="nerfstudio",
+                                           version=self.version, inputs=self.inputs, frames=10)
+        self.assertEqual(manifest["registered"], 9)
+        self.assertEqual(json.loads((unpacked / "transforms.json").read_text()), self.transforms(9))
+
+        self.advertise(archive)
+        output = self.process()
+        self.assertEqual(self.full_alignments, [])
+        (stage, command), = [entry for entry in self.stages if entry[0] == "aligning"]
+        attempt = self.root / "attempt2"
+        self.assertEqual(command, ["ns-process-data", "images", "--data", str(attempt / "checkpoint-frames"),
+                                   "--output-dir", str(attempt / "dataset"), "--skip-colmap"])
+        # ns-process-data renames frames to frame_00001…; links under those names keep the model's names valid.
+        self.assertEqual(self.links, {f"frame_{index + 1:05d}.jpg": str(attempt / f"photos/frame_{index:05d}.jpg")
+                                      for index in range(10)})
+        self.assertEqual(self.copied, ["cameras.bin", "images.bin", "points3D.bin"])
+        self.assertNotIn(("PUT", "checkpoint"), self.requests())
+        training = next(event for event in self.events if event[:2] == ("PATCH", "training"))
+        self.assertEqual(training[2], {"alignment_ratio": 0.9})
+        self.assertIn("reusing the saved alignment (9/10 frames).", output)
+        self.assertIn("Completed capture capture", output)
+
+    def test_nerfstudio_aligns_from_scratch_when_the_regenerated_transforms_differ(self):
+        self.client, self.version = self.make_client("nerfstudio"), "ns-process-data-1+ns1.1.5"
+        self.advertise(self.first_attempt())
+        output = self.process(drift=1e-3)
+        commands = [command for stage, command in self.stages if stage == "aligning"]
+        self.assertEqual(["--skip-colmap" in command for command in commands], [True, False])
+        self.assertEqual(self.full_alignments, [["checkpoint", "checkpoint-frames"]])
+        self.assertIn("reusing the saved alignment failed (the regenerated transforms.json differs from the saved one)", output)
+        self.assertEqual(self.uploads["x-checkpoint-backend"], "nerfstudio")
+        self.assertIn("Completed capture capture", output)
+
+    def test_the_version_tag_names_the_aligner_and_its_settings(self):
+        brush = worker.Worker("http://localhost", "t" * 32, 7000, backend="brush", max_resolution=1600)
+        nerfstudio = worker.Worker("http://localhost", "t" * 32, 7000)
+        server = r"[A-Za-z0-9._@+-]{1,64}"  # the API's X-Checkpoint-Version pattern
+        with mock.patch.object(worker.importlib.metadata, "version", return_value="3.13.0") as version:
+            self.assertEqual(brush.checkpoint_version(), "mac-colmap-1@1600+pycolmap3.13.0")
+            version.assert_called_with("pycolmap")
+            self.assertEqual(nerfstudio.checkpoint_version(), "ns-process-data-1+ns3.13.0")
+            version.assert_called_with("nerfstudio")
+        with mock.patch.object(worker.importlib.metadata, "version", return_value="1.0+local build/x" + "9" * 40):
+            tag = brush.checkpoint_version()
+        self.assertEqual(tag, "mac-colmap-1@1600+pycolmap1.0_local_build_x" + "9" * 15)
+        self.assertRegex(tag, rf"\A{server}\Z")
+        for error in (worker.importlib.metadata.PackageNotFoundError("pycolmap"), ValueError("broken metadata")):
+            with mock.patch.object(worker.importlib.metadata, "version", side_effect=error):
+                self.assertIsNone(brush.checkpoint_version())
+        with mock.patch.object(worker.importlib.metadata, "version", return_value=""):
+            self.assertIsNone(brush.checkpoint_version())
+
+    def test_downloads_stop_one_byte_past_the_expected_size(self):
+        destination = self.root / "download"
+        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
+            with self.assertRaisesRegex(RuntimeError, r"\AThe checkpoint download was incomplete\. Retry the capture\.\Z"):
+                self.client.download("capture/checkpoint", destination, "lease", 10, label="checkpoint")
+        self.assertEqual(destination.stat().st_size, 11)
+        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * 10)):
+            self.client.download("capture/checkpoint", destination, "lease", 10, label="checkpoint")
+        self.assertEqual(destination.stat().st_size, 10)
+        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
+            self.client.download("capture/video", destination, "lease")
+        self.assertEqual(destination.stat().st_size, 3 * 1024 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main()

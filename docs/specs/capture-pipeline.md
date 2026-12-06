@@ -1,7 +1,7 @@
 # Spec: Capture state machine and worker protocol
 
-**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12) and S12 (progressive LOD, §7.13). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
-**Related**: PRD R1.5, R2–R3, R3.7, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0009
+**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12) S12 (progressive LOD, §7.13) and S13 (retries reuse the alignment, §7.14). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
+**Related**: PRD R1.5, R2–R3, R3.6, R3.7, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0009
 
 ## 1. Capture states
 
@@ -22,12 +22,12 @@ queued ──claim { preview: true }──▶ previewing ──▶ aligning ─�
 | `uploading` | `POST /api/captures` creates manifest | All images uploaded and owner submits |
 | `queued` | Owner submits (from `uploading` or `failed`) | A worker claims it (oldest `created_at` first) |
 | `previewing` (S11) | Worker claim with `{ "preview": true }` (§7.12) | `PATCH status` to `aligning`, `failed`, or lease expiry |
-| `aligning` / `training` / `exporting` | Worker claim (without a preview) / `PATCH status` (forward by exactly one step, or same step as heartbeat) | Next stage, `failed`, or lease expiry |
+| `aligning` / `training` / `exporting` | Worker claim (without a preview) / `PATCH status` (forward by exactly one step, or same step as heartbeat). S13: a retry that reuses a saved alignment still enters `aligning` and leaves it the same way (§7.14) | Next stage, `failed`, or lease expiry |
 | `ready` | Worker `PUT result` while `exporting` with a valid lease; the same conditional UPDATE sets `result_key` and, if the attempt stored an SPZ, `spz_bytes` | Terminal |
 | `failed` | Worker reports `failed`, or `updated_at` older than 10 min in an active state (lease expiry, see §7.4) | Owner resubmits |
 | `deleting` (S7) | Owner `DELETE` on a capture with no live lease (`uploading`, `queued`, `ready`, `failed`) | Its objects are purged by the same request or by the cron; the row stays as a tombstone for `PURGE_GRACE_MS` (1 h) and is removed by the cron after a final empty listing (§7.10). Hidden from the owner (404 everywhere), never claimed, resubmitted, renamed or uploaded to |
 
-Each transition records its entry time in `queued_at`, `previewing_at` (S11), `aligning_at`, `training_at`, `exporting_at`, `ready_at` or `failed_at` (ms). A same-stage heartbeat does not move the timestamp. Resubmitting resets `previewing_at`…`failed_at` and `alignment_ratio`, so the columns always describe the current attempt (PRD X2).
+Each transition records its entry time in `queued_at`, `previewing_at` (S11), `aligning_at`, `training_at`, `exporting_at`, `ready_at` or `failed_at` (ms). A same-stage heartbeat does not move the timestamp. Resubmitting resets `previewing_at`…`failed_at` and `alignment_ratio`, so the columns always describe the current attempt (PRD X2). It keeps the capture's alignment checkpoint (S13, §7.14), which belongs to the capture, not to an attempt.
 
 Invariants:
 - I1. A capture in an active state has exactly one non-null `lease`; `uploading`, `queued`, `ready` and `failed` have none. (Before S2 a worker-reported `failed` kept its lease until resubmit; it is now cleared in the same UPDATE, and the stale-lease sweep clears any lease left on a `failed` row by older code, §7.4.)
@@ -37,6 +37,7 @@ Invariants:
 - I5. From submit onwards, the image objects a capture references (`images.object_key`) never change (§7.2).
 - I6. The published result object is written only by the attempt that published it; a stale or losing attempt can never overwrite it (§7.3).
 - I7. (S7) No write stored after the flip to `deleting` is ever committed, and every object under `{id}/` is eventually deleted. The `captures` row is removed only after a listing of `{id}/` that started more than `PURGE_GRACE_MS` after the flip came back empty, and a request admitted before the flip stops writing at `REQUEST_DEADLINE_MS`; that is the fast path. R2 does not bound when a put already under way completes, so an object can still land after the row is gone; the cron's orphan sweep deletes objects older than `ORPHAN_MIN_AGE_MS` under any `{id}/` with no row, within about that age plus the time its random start takes to cover the bucket (§7.10).
+- I8. (S13) A capture has at most one recorded alignment checkpoint. Only an attempt that ran its own alignment records one, under its live lease, while `training` or `exporting`. A worker reuses it only when the backend, the pipeline version tag and the digest of the attempt's own input frames all match, and when the archive passes every check in §7.14. I5 makes the inputs fixed from submit, so a checkpoint never describes photos other than the capture's; for a video the digest covers the extracted frames, which must match byte for byte.
 
 ## 2. Owner API (browser)
 
@@ -92,8 +93,10 @@ All routes require `Authorization: Bearer <WORKER_TOKEN>` (≥ 32 chars, compare
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/api/worker/claim` | Atomically claim oldest `queued` → `{ job: { id, status, image_count, source_kind, lease, images[], video? } \| null }`. S10: a video job has `images: []` and `video: { bytes, mime }`. S11: a body of `{ "preview": true }` claims into `previewing` instead of `aligning`; any other body (or none) keeps the old behaviour |
+| POST | `/api/worker/claim` | Atomically claim oldest `queued` → `{ job: { id, status, image_count, source_kind, lease, images[], video? } \| null }`. S10: a video job has `images: []` and `video: { bytes, mime }`. S11: a body of `{ "preview": true }` claims into `previewing` instead of `aligning`; any other body (or none) keeps the old behaviour. S13: every job carries `checkpoint: { backend, version, inputs, bytes }` when the capture has a saved alignment, else `checkpoint: null` (never the R2 key; §7.14) |
 | GET | `/api/worker/:id/video` | S10: download the source video (lease holder only) |
+| GET | `/api/worker/:id/checkpoint` | S13: download the capture's alignment checkpoint (lease holder, any active state); 404 when there is none (§7.14) |
+| PUT | `/api/worker/:id/checkpoint` | S13: record an alignment checkpoint, a gzip tar of 1 B–64 MB, described by `X-Checkpoint-Backend` (`brush`\|`nerfstudio`), `X-Checkpoint-Version` (`[A-Za-z0-9._@+-]{1,64}`) and `X-Checkpoint-Inputs` (64 lowercase hex), else 400. Only while `training` or `exporting` under a live lease, else 409. A repeat replaces the previous checkpoint and deletes it (§7.14) |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | PATCH | `/api/worker/:id/status` | `{ status, error?, metrics? }` — heartbeat (same stage), advance one stage, or `failed`. Optional `metrics: { alignment_ratio }` (number 0–1, else 400; unknown keys ignored; a missing value keeps the stored one) |
 | PUT | `/api/worker/:id/preview.spz` | S11: the attempt's fast preview, an SPZ (`Content-Length` 1 B–48 MB, fully validated like `result.spz`). Only while `previewing` under a live lease, else 409; a repeat replaces the previous preview (§7.12) |
@@ -114,6 +117,7 @@ Worker behaviour: heartbeat every 25 s, kept running through the result upload; 
 - The result upload is streamed and retried with backoff (5, 15, 45, 120 s) on network errors, 429 and 5xx (the server returns 503 for transient failures). A 2xx PUT wins over a concurrent heartbeat 409. If an attempt's outcome is unknown (timeout mid-response), one confirming PUT is sent; the server's idempotent finalisation makes that safe.
 - Since S5, after validation the worker converts the PLY to SPZ (`gpu-worker/spz.py`, numpy) and uploads it to `result.spz` (same backoff, but only the first two retries, since the PLY alone is still a complete delivery), then uploads the PLY to `result`. SPZ is best effort: a conversion error (including missing numpy), an SPZ over 48 MB, or any SPZ upload failure other than a lost lease (e.g. 404 from a server that predates SPZ, or a 400 rejection) is logged and the job delivers the PLY alone. Workers that predate S5 never call `result.spz` and keep working unchanged.
 - Since S12, once the SPZ is converted the worker also makes a coarse LOD from the same PLY (`convert_lod`, §7.13) and uploads it to `result.lod.spz` first, then the SPZ, then the PLY. The LOD is best effort in the same way: a conversion error, or any upload failure other than a lost lease (including 404 from a server that predates S12), is logged and the job carries on. It does not depend on the SPZ: a PLY-only delivery still gets a LOD, which is shown while the larger PLY downloads.
+- Since S13, a retry of a capture reuses a saved alignment when the claim offers one for the same backend, version and input frames: the worker downloads and verifies it, skips COLMAP, still reports `aligning` and still sends `alignment_ratio`. After a fresh alignment it uploads a checkpoint right after the PATCH to `training`. Both are best effort: any mismatch, a corrupt archive or a failed step means a full alignment, and a failed upload is logged. Only a lost lease (401/403/409) fails the attempt (§7.14).
 - If the upload finally fails, the validated PLY is moved to a recovery folder (`--recovery-dir`, default `~/.cache/spatial-camera/recovered`, newest 10 kept) and its path is logged before the temp dir is removed.
 
 ## 4. Reconstruction backends
@@ -122,6 +126,11 @@ Worker behaviour: heartbeat every 25 s, kept running through the result upload; 
 |---|---|---|---|
 | `nerfstudio` (CUDA) | `ns-process-data images` (COLMAP); require ≥ max(8, 60%) frames registered | `ns-train splatfacto`, 7000 iterations | `ns-export gaussian-splat` |
 | `brush` (Apple Silicon) | `mac_pipeline.py`: EXIF orientation applied, pycolmap CPU SIFT (8192 features, all cores), exhaustive matching ≤ 100 photos else sequential with exhaustive fallback (≤ 300 photos), incremental mapping, same 60% rule, gravity alignment to +Z, undistort | `brush_app`, 7000 steps, ≤ 300k splats, SH degree 2 | Brush exports PLY at final step |
+
+Alignment reuse (S13, §7.14). With a verified checkpoint, the align step shrinks:
+- **Brush.** `mac_pipeline.py photos dataset --reuse <checkpoint>` applies EXIF orientation as usual, checks the saved model against the photos and undistorts from it. Feature extraction, matching, mapping and gravity alignment are skipped, because the saved model is already gravity-aligned. A fresh run records the selected model's path in `alignment.json` (`model`, e.g. `sparse/0`); that directory is what the worker checkpoints.
+- **Nerfstudio.** `ns-process-data images --skip-colmap` over the restored `colmap/sparse/0`; the `transforms.json` it writes must equal the saved one.
+- **Version tags.** Brush uses `mac-colmap-1@<max resolution>+pycolmap<version>`. Nerfstudio uses `ns-process-data-1+ns<version>`. A worker that cannot read its aligner's version neither saves nor reuses checkpoints.
 
 Mac backend notes (S4; measured in `docs/plan/runs/2026-11-22-mac-dryrun.md` and `2026-11-22-s4-e2e.md`):
 
@@ -172,6 +181,7 @@ Mac backend notes (S4; measured in `docs/plan/runs/2026-11-22-mac-dryrun.md` and
 | `{id}/attempts/{attempt}/result.ply`, `result.spz` | Results published before per-request keys | `result_key`; the SPZ beside it when `spz_key` is NULL and `spz_bytes` is not |
 | `{id}/result.ply` | Pre-S2 results only | Fallback when `result_key` is NULL |
 | `{id}/video/{uuid}.mp4\|mov` | S10: owner multipart upload, with a fresh key each time an upload starts | `captures.video_key` once `video_uploaded=1` (§7.11) |
+| `{id}/checkpoints/alignment.{uuid}.tar.gz` | S13: worker checkpoint PUT, a fresh key per request. Capture-level, outside `attempts/` | `captures.checkpoint_key` (§7.14) |
 
 Leases are bearer secrets, so they never appear in object keys. No key under `attempts/` is ever written twice, so a key, once referenced by the row, names fixed bytes (C2). Unreferenced keys left by failed or superseded attempts are collected (§7.7).
 
@@ -211,7 +221,7 @@ The same sweep also clears `lease` on up to 100 `failed` rows that still hold on
 
 The API runs no DDL. The schema lives in `db/schema.ts`; `npm run db:generate` emits SQL into `drizzle/`, which the build packages into `dist/.openai/drizzle` for the host to apply. Locally, `node db/migrate.mjs` (run automatically as `predev`, or as `npm run db:migrate:local`) applies pending migrations to the `vinext dev` database (`.wrangler/state/v3`), recording them in `d1_migrations` (the table `wrangler d1 migrations apply` uses). Before applying a pending migration it checks whether the tables, columns and indexes it creates already exist (`sqlite_master`, `PRAGMA table_info`). If all of them do, as in a pre-migration database whose tables came from the old runtime DDL, or one where the SQL was run with `wrangler d1 execute --file`, it records the migration as applied without running it. If only some exist, it stops with a message that lists what is present and what is missing. Migration `0001_api_integrity_hot_path` adds `uploaded_count`, `result_key`, the stage timestamps, `alignment_ratio`, `images.object_key` and the four indexes.
 
-Migrations are schema-only, as the host requires: no `UPDATE` backfills or seed data, and an added column's default is a constant. The code is correct on un-backfilled legacy rows instead: a NULL `result_key` on a `ready` row reads `{id}/result.ply` (§7.1); `uploaded_count` is recounted on every image upload (§7.2) and reported as `image_count` once past `uploading`; and the sweep clears leftover leases (§7.4). `uploaded_count` is maintained on upload, so list and detail reads need no per-row COUNT. Migration `0002_spz_result` (S5) adds the nullable `captures.spz_bytes`; existing rows read NULL, meaning "PLY only", which is exactly what they are. Migration `0003_attempt_keys_gc` (S5 review) adds the nullable `captures.spz_key` (NULL on older rows, which then read the SPZ beside their PLY, §7.1), `gc_pending` (integer, default 0) and the index `captures_gc_pending_idx (gc_pending, updated_at)`. Rows that predate it are never marked, so their leftover attempts, if any, stay until a later claim of the same capture. Migration `0005_video_source` (S10) adds these columns to `captures` (§7.11): `source_kind` (text, default `'photos'`, so every existing row is a photo capture); the nullable `video_key`, `video_upload_id`, `video_bytes` and `video_mime`; and `video_uploaded` and `keep_video` (integer, default 0).
+Migrations are schema-only, as the host requires: no `UPDATE` backfills or seed data, and an added column's default is a constant. The code is correct on un-backfilled legacy rows instead: a NULL `result_key` on a `ready` row reads `{id}/result.ply` (§7.1); `uploaded_count` is recounted on every image upload (§7.2) and reported as `image_count` once past `uploading`; and the sweep clears leftover leases (§7.4). `uploaded_count` is maintained on upload, so list and detail reads need no per-row COUNT. Migration `0002_spz_result` (S5) adds the nullable `captures.spz_bytes`; existing rows read NULL, meaning "PLY only", which is exactly what they are. Migration `0003_attempt_keys_gc` (S5 review) adds the nullable `captures.spz_key` (NULL on older rows, which then read the SPZ beside their PLY, §7.1), `gc_pending` (integer, default 0) and the index `captures_gc_pending_idx (gc_pending, updated_at)`. Rows that predate it are never marked, so their leftover attempts, if any, stay until a later claim of the same capture. Migration `0005_video_source` (S10) adds these columns to `captures` (§7.11): `source_kind` (text, default `'photos'`, so every existing row is a photo capture); the nullable `video_key`, `video_upload_id`, `video_bytes` and `video_mime`; and `video_uploaded` and `keep_video` (integer, default 0). Migration `0008_stage_checkpoints` (S13) adds the nullable `checkpoint_key`, `checkpoint_bytes`, `checkpoint_backend`, `checkpoint_version` and `checkpoint_inputs` (§7.14); existing rows read NULL, meaning "no saved alignment", so their next retry aligns in full.
 
 The worker’s alignment ratio is persisted by the status PATCH using `alignment_ratio=COALESCE(?,alignment_ratio)`. The training transition supplies it for both backends; heartbeat and exporting requests omit it and preserve the value. A new submission clears it (§3).
 
@@ -244,7 +254,7 @@ Per-request keys (§7.1) mean an attempt that dies between its SPZ and its PLY, 
 - **Clearing the mark.** Only when the listing is exhausted, with `UPDATE captures SET gc_pending=0 WHERE id=? AND status=? AND updated_at=?`. If the row changed meanwhile (resubmitted, claimed again), the mark stays and a later run looks again. A capture with more than 500 leftover keys keeps its mark and is finished over several runs.
 - **Errors** are logged per capture and never fail the publish or the cron. A collection that throws (R2 or D1 unavailable) records `gc_pending = gc_pending + 1`, so the capture sinks behind the others instead of filling every batch. After 5 failures (`gc_pending` reaches 6) it is no longer selected, a "gave up" line names its `attempts/` prefix for manual cleanup, and its mark stays truthy. A new claim resets it to 1; a successful collection clears it to 0.
 
-Image uploads (§7.2) are not covered here: they replace their predecessor in the same request, and a 409 after submit deletes its own object.
+Image uploads (§7.2) are not covered here: they replace their predecessor in the same request, and a 409 after submit deletes its own object. Neither are alignment checkpoints (S13): they live under `{id}/checkpoints/`, which collection never lists, and the checkpoint PUT deletes the one it replaces (§7.14).
 
 ### 7.8 Platform limits and the 0003 deploy
 
@@ -322,6 +332,7 @@ Captures are kept until their owner deletes them; nothing expires on its own. No
 **Why it is race-free.** Every writer stores its object first and then commits with a conditional UPDATE that `deleting` fails, and a writer whose UPDATE fails deletes what it stored. If the commit itself throws (D1 unavailable), `committing()` deletes the stored object before the error propagates:
 - *Image PUT* (§7.2): `deleting` is not `uploading`, so the batch marks nothing and the new object is deleted (409). After the rows are gone, the image lookup or the UPDATE fails the same way.
 - *Worker `result`/`result.spz` PUT and heartbeat*: a `deleting` row is not in an active state, so the job route answers 409 and deletes the attempt's folder before storing anything. A PUT that passed its checks before the flip stores its object, then its conditional UPDATE (lease, `exporting`, freshness) fails, and `unpublished` deletes its own key by name first, then the attempt's folder (§7.3 step 4), so a folder with more than one listing page cannot hide the rejected object. Once the rows are gone, the job lookup finds nothing, no attempt folder is derived, and nothing is stored.
+- *Worker checkpoint PUT* (S13, §7.14): the same pattern. A `deleting` row fails the job route's lease check before anything is stored. A PUT admitted earlier stores under `{id}/checkpoints/`, and its conditional UPDATE (lease, `training`/`exporting`, freshness) then fails, so it deletes its own key. The recorded checkpoint is under `{id}/`, so the purge lists and deletes it with everything else.
 - *Claim vs delete*: a claim moves only `queued` rows and the delete only lease-free states, and both are single conditional UPDATEs, so D1 serialises them: a claimed capture can't be deleted (409), and a deleted one is never claimed.
 - *Owner routes*: every owner lookup filters `status != 'deleting'`, so submit, rename, uploads and reads see 404; the list hides it.
 
@@ -438,6 +449,8 @@ A preview failure is never fatal. This covers a failed or timed-out step, an SPZ
 
 **Not built.** A CUDA (gsplat) preview, a pose-model preview (MapAnything-apache or VGGT-Commercial), and seeding a failed full alignment with preview poses (ADR-0008 amendment).
 
+**Retries (S13).** The preview is not checkpointed, and a retry rebuilds it in full. It aligns a 40-frame subset at 768 px, a different input set and resolution from the full alignment, so the saved full model cannot stand in for it without a second, preview-specific checkpoint. The preview takes about 2 minutes, so that is left out. A retry that reuses the full alignment (§7.14) still runs the preview first, then skips COLMAP.
+
 ### 7.13 Progressive LOD (S12, ADR-0007, PRD R4.3)
 
 A `ready` scene can carry a coarse level of detail (LOD): at most 50,000 splats at SH degree 0, under 1 MB. The viewer shows it within a second or two, then replaces it with the full scene once that has downloaded. The LOD is optional at every step. Without one, everything behaves as before S12.
@@ -472,6 +485,65 @@ A `ready` scene can carry a coarse level of detail (LOD): at most 50,000 splats 
 **Measured** (2026-12-07, the S4 Brush scene, 233,586 splats): the full SPZ is 4.98 MB and the LOD is 862,748 bytes, 5.8× smaller. The scale factor was 1.010, conversion took 0.14 s, and the LOD's bounding box frames the same view as the full scene. A second Brush scene gave a LOD of 857,049 bytes (factor 1.012).
 
 **Not built.** Several LOD levels or tiling, a LOD for the S11 preview, and Spark's own paged LOD formats.
+
+### 7.14 Alignment checkpoints (S13, PRD R3.6)
+
+A retry used to rerun every stage. Alignment (COLMAP) is the expensive one, 6–11 minutes for 64 photos on the Mac, and its inputs cannot change after submit (I5). So after a fresh alignment the worker saves it, and a later attempt of the same capture reuses it and starts at undistortion (Brush) or at `transforms.json` (Nerfstudio).
+
+**Archive.** A gzip tar (PAX) written by `gpu-worker/checkpoint.py`, standard library only:
+- `manifest.json`: `{ format: 1, backend, version, inputs, frames, registered }`.
+- The backend's metadata: `alignment.json` for Brush, or `transforms.json` as `ns-process-data` wrote it for Nerfstudio.
+- The selected sparse model as `model/*.bin`. `cameras.bin`, `images.bin` and `points3D.bin` are required; pycolmap's `rigs.bin` and `frames.bin` come along. For Brush this is the gravity-aligned model that `alignment.json` names under `model`.
+
+It never holds images or undistorted outputs. Members have fixed metadata (mode 0644, mtime 0, no owner), and gzip runs at level 6, because level 9 was 15 times slower for 0.6% less. The 64-photo South Building set packs to 9.0 MB, from 23.9 MB of model files ([run log](../plan/runs/2026-12-06-s13-reuse.md)).
+
+**Inputs digest.** SHA-256 seeded with `spatial-camera-inputs-1\0`, then `name\0size\0sha256(content)\n` for every file in the job's `photos/` folder, sorted by name. It is computed after the frames are final: downloaded photos are named `frame_NNNNN` in manifest order, and a video's frames come out of extraction (§7.11). A photo capture's inputs are frozen (I5). A video is re-extracted on every attempt, so its frames must come out byte-identical (same ffmpeg build, same selection), or the digest differs and the attempt aligns in full. That is the "frames must match exactly" rule, and it errs towards a full alignment.
+
+**Version tag.** The checkpoint names the aligner that made it:
+- Brush: `mac-colmap-1@<--max-resolution>+pycolmap<version>`. SIFT runs at the undistortion size, so a different resolution is a different alignment.
+- Nerfstudio: `ns-process-data-1+ns<version>`.
+
+The package version is read with `importlib.metadata`, limited to `[A-Za-z0-9._-]` and 32 characters. If it cannot be read, the worker neither saves nor reuses checkpoints: two unknown installs must not share an alignment. Bumping the `-1` retires every existing checkpoint, which is how a change to the alignment code itself is handled. The tag does not include the COLMAP binary that Nerfstudio calls, or pycolmap's own build options.
+
+**Save** (`Worker.save_checkpoint`). After a fresh alignment, right after the PATCH to `training` (which sends `alignment_ratio`), the worker:
+1. packs the checkpoint into the job folder;
+2. checks that the model directory is inside the job folder and the archive is at most 64 MB;
+3. sends `PUT /api/worker/:id/checkpoint` with `X-Checkpoint-Backend`, `X-Checkpoint-Version` and `X-Checkpoint-Inputs`. This goes through `upload_result` with the first two retry delays and a `training` heartbeat as the confirming probe.
+
+It is best effort. A 404 from a server without the route, a 400 or 413, a pack error or a failed retry is logged ("alignment checkpoint not saved …; a retry will align again"), and training goes on. Only a lost lease (409, 401/403, or the heartbeat's own lease loss) fails the attempt, as in any stage. An attempt that reused a checkpoint does not upload it again.
+
+**Server** (`worker/api.ts`). The PUT is a job route, so the lease must match and be fresh before anything is read. Then:
+1. The status must be `training` or `exporting`, so the attempt's own alignment has finished; otherwise 409 "Alignment has not finished for this attempt." The three headers must be well formed, else 400.
+2. The body is streamed to a fresh key `{id}/checkpoints/alignment.{uuid}.tar.gz` by `storeSplat`, with `Content-Length` 1 B–64 MB (`MAX_CHECKPOINT_BYTES`; 413 above) and a gzip signature (400 otherwise). The API checks nothing else: the archive is opaque to it, and the worker that downloads it validates every member.
+3. One `committing()` batch reads the current `checkpoint_key` and runs `UPDATE captures SET checkpoint_key=?, checkpoint_bytes=?, checkpoint_backend=?, checkpoint_version=?, checkpoint_inputs=? WHERE id=? AND lease=? AND status IN ('training','exporting') AND updated_at >= done − 10 min`.
+4. If that UPDATE matches no row (the lease was lost or went stale, the capture failed, or it is being deleted), the new object is deleted, a stale lease expires the capture, and the PUT returns 409. The capture keeps whatever checkpoint it had.
+5. Otherwise the replaced object, if any, is deleted. The newest recorded checkpoint wins. Because the read and the UPDATE run in one batch, two PUTs that commit in either order each delete exactly the key they replaced.
+
+The columns are not in `UNPUBLISHED_CLEARED`, so no claim, failure, expiry, publication or resubmit clears them. The key lives outside `attempts/`, so attempt collection never lists it (§7.7). It is removed with the capture: `{id}/` is purged, and the orphan sweep covers it (§7.10).
+
+**Offer.** The claim's `RETURNING` reads the five columns, and every job carries `checkpoint: { backend, version, inputs, bytes }` or `checkpoint: null`. The R2 key is never sent. `GET /api/worker/:id/checkpoint` streams the object to the lease holder in any active state, or returns 404 when there is none. No owner or share route reads these columns. The owner's capture JSON lists named fields only, and `SHARED_SELECT` names its columns, so the checkpoint is not even exposed as a flag.
+
+**Reuse** (`Worker._process`). After the photos are downloaded (or the frames extracted) and after any fast preview (§7.12), the capture is `aligning`. The worker then:
+1. Computes its version tag and inputs digest. It skips reuse when the job has no `checkpoint` key (a server that predates S13), when the version is unknown, or when the advert's `(backend, version, inputs)` differs from its own. It downloads nothing in those cases.
+2. Checks the advertised size (an integer, 1 B–64 MB), then downloads into `checkpoint.tar.gz`. The download stops one byte past the advertised size, so an oversized body cannot fill the disk, and any size other than the advertised one is refused.
+3. Runs `checkpoint.restore` into a new directory `checkpoint/`:
+   - The archive must be 1 B–64 MB and decompress to at most 257 MB. A first pass inflates and discards it, so a gzip bomb is refused before `tarfile` parses a header.
+   - Members are read one by one, never with `extractall`. Each must be a regular file whose name matches `manifest.json | alignment.json | transforms.json | model/[A-Za-z0-9_]{1,64}.bin`, so there are no absolute paths, no `..`, and no links, devices or directories. There are at most 64 members, each at most 192 MB and 256 MB in total, with no duplicates. Each is written with `open("xb")`, so nothing existing is followed or replaced, and must be exactly its declared size.
+   - The manifest must have `format` 1, the attempt's backend, version, inputs and frame count, and a `registered` count of 1…frames. The metadata must parse, and the three model files must be present.
+4. Runs the shortened align step (§4). Brush runs `mac_pipeline.py --reuse checkpoint`, which re-checks the model: every image it names must be one of the photos, the 60% registration rule must hold, and the model must have 3D points. It then undistorts and writes `alignment.json` with `reused: true`. Nerfstudio links the frames as `checkpoint-frames/frame_00001…` (the names `ns-process-data` gives its copies, which the saved model already uses), copies the model to `dataset/colmap/sparse/0`, runs `ns-process-data images --skip-colmap`, and requires the regenerated `transforms.json` to equal the saved one (numbers to 1e−9).
+5. Sends the PATCH to `training` with `alignment_ratio` = registered / frames, exactly as after a fresh alignment (ADR-0005). The ratio comes from the reused `alignment.json` or `transforms.json`.
+
+Any failure in steps 2–4 is logged ("the saved alignment is unusable (…)" or "reusing the saved alignment failed (…)"). This covers HTTP 404 or 5xx, a short or long body, a corrupt or hostile archive, a manifest that does not match, and a failed `--reuse` or `--skip-colmap` step. The worker deletes the archive and any partial `dataset/`, and aligns from scratch in the same attempt. That fresh alignment then uploads a new checkpoint, which replaces the unusable one. A 401, 403 or 409 on the download means the lease is lost, and the attempt fails with "The processing lease was lost." as in any stage.
+
+**Interactions.**
+- *Preview* (§7.12): unchanged and not checkpointed. A retry rebuilds it before reusing the full alignment.
+- *Resubmit*: keeps the checkpoint. That is its purpose.
+- *Owner delete*: `{id}/` is purged, checkpoint included (§7.10).
+- *A capture that becomes `ready`*: keeps its checkpoint until the owner deletes it. `ready` is terminal, so nothing reads it again. It is at most 64 MB per capture, and about 9 MB for 64 photos.
+
+**Risks.**
+- The Nerfstudio path is covered by unit tests with a mocked `ns-process-data`, but has not been run against real Nerfstudio (no CUDA host). If `--skip-colmap` rewrites `transforms.json` differently, the equality check fails and the worker aligns in full, so the cost is a wasted minute, not a wrong scene.
+- If deleting a replaced checkpoint fails, it is logged and the object stays under `{id}/checkpoints/` until the capture is deleted.
 
 ## 8. Client-side preparation (S6, S9, S14; R1.3, R1.4, R1.6)
 

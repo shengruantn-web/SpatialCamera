@@ -1,11 +1,13 @@
 """Pull-based Gaussian-splat worker: CUDA/Nerfstudio or Apple Silicon/Brush."""
 import argparse
 import http.client
+import importlib.metadata
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import struct
@@ -30,6 +32,8 @@ PREVIEW_FRAMES = 40
 PREVIEW_STEPS = 1500
 PREVIEW_SPLATS = 200000
 PREVIEW_STAGE_TIMEOUT = 900  # per preview step; a slower preview is skipped, never waited on
+# S13 (PRD R3.6, spec §7.14): matches the API's MAX_CHECKPOINT_BYTES and checkpoint.MAX_ARCHIVE_BYTES.
+MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024
 
 
 def load_spz():
@@ -41,6 +45,17 @@ def load_spz():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sys.modules["spatial_camera_spz"] = module
+    return module
+
+
+def load_checkpoint():
+    """The sibling checkpoint.py (S13), loaded by path like spz.py. Standard library only."""
+    module = sys.modules.get("spatial_camera_checkpoint")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("spatial_camera_checkpoint", Path(__file__).with_name("checkpoint.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["spatial_camera_checkpoint"] = module
     return module
 
 
@@ -262,8 +277,8 @@ class Worker:
         # Optional headers supplied by the chosen hosting gateway; never log them.
         self.gateway_headers = json.loads(os.environ.get("SPATIAL_GATEWAY_HEADERS", "{}"))
 
-    def request(self, path, method="GET", payload=None, lease=None, raw=False):
-        headers = {**self.gateway_headers, "Authorization": f"Bearer {self.token}"}
+    def request(self, path, method="GET", payload=None, lease=None, raw=False, headers=None):
+        headers = {**(headers or {}), **self.gateway_headers, "Authorization": f"Bearer {self.token}"}
         if lease:
             headers["X-Job-Lease"] = lease
         if isinstance(payload, dict):
@@ -283,14 +298,21 @@ class Worker:
             except json.JSONDecodeError as exc:
                 raise RuntimeError("The worker endpoint returned a non-JSON response. Check hosting gateway authentication.") from exc
 
-    def download(self, path, destination, lease, expected=None):
-        """Streams a worker GET to a file: request() buffers, and a source video can be 1 GB."""
+    def download(self, path, destination, lease, expected=None, label="video"):
+        """Streams a worker GET to a file: request() buffers, and a source video can be 1 GB.
+        With `expected`, reads at most one byte more, so an oversized response cannot fill the disk."""
         headers = {**self.gateway_headers, "Authorization": f"Bearer {self.token}", "X-Job-Lease": lease}
         request = urllib.request.Request(self.base_url + "/api/worker/" + path, headers=headers)
         with urllib.request.urlopen(request, timeout=180) as response, open(destination, "wb") as output:
-            shutil.copyfileobj(response, output, 1024 * 1024)
+            remaining = math.inf if expected is None else expected + 1
+            while remaining > 0:
+                chunk = response.read(int(min(1024 * 1024, remaining)))
+                if not chunk:
+                    break
+                output.write(chunk)
+                remaining -= len(chunk)
         if expected is not None and destination.stat().st_size != expected:
-            raise RuntimeError("The video download was incomplete. Retry the capture.")
+            raise RuntimeError(f"The {label} download was incomplete. Retry the capture.")
 
     def extract_frames(self, job, root, photos, run):
         """S10 (ADR-0009): downloads the job's video and selects its frames into `photos` as a stage
@@ -372,8 +394,10 @@ class Worker:
             print(f"Capture {job_id}: LOD upload failed ({exc}); delivering without it.", flush=True)
 
     def upload_result(self, job_id, lease, path, lease_lost, *, endpoint="result", retry_delays=None,
-                      probe_status="exporting"):
-        label = {"result": "Result", "preview.spz": "Preview", "result.lod.spz": "LOD"}.get(endpoint, "SPZ")
+                      probe_status="exporting", headers=None):
+        label = {"result": "Result", "preview.spz": "Preview", "result.lod.spz": "LOD", "checkpoint": "Checkpoint"}.get(endpoint, "SPZ")
+        # Only some uploads describe themselves in headers (S13); the others keep request()'s plain signature.
+        extra = {"headers": headers} if headers else {}
         retry_delays = self.retry_delays if retry_delays is None else tuple(retry_delays)
         if lease_lost.is_set():
             raise RuntimeError(f"The processing lease was lost before {label.lower()} upload.")
@@ -390,7 +414,7 @@ class Worker:
             try:
                 # Reopen for each attempt so retries stream from byte zero.
                 with path.open("rb") as source:
-                    self.request(f"{job_id}/{endpoint}", "PUT", source, lease, raw=True)
+                    self.request(f"{job_id}/{endpoint}", "PUT", source, lease, raw=True, **extra)
                 return
             except urllib.error.HTTPError as exc:
                 code = exc.code
@@ -475,6 +499,115 @@ class Worker:
             print(f"Capture {job_id}: preview skipped ({type(exc).__name__}: {exc}); building the full scene.", flush=True)
         finally:
             shutil.rmtree(preview, ignore_errors=True)
+
+    def checkpoint_version(self):
+        """S13 (spec §7.14): the tag a checkpoint must carry to be reused here. It names the aligner and its
+        version, plus Brush's --max-resolution (SIFT runs at that size). None, so no checkpoints at all,
+        when the aligner's version cannot be read: two unknown installs must never share alignments."""
+        package = "pycolmap" if self.backend == "brush" else "nerfstudio"
+        try:
+            version = re.sub(r"[^A-Za-z0-9._-]", "_", importlib.metadata.version(package))[:32]
+        except Exception:  # PackageNotFoundError, or broken metadata
+            return None
+        if not version:
+            return None
+        if self.backend == "brush":
+            return f"mac-colmap-1@{self.max_resolution}+pycolmap{version}"
+        return f"ns-process-data-1+ns{version}"
+
+    def checkpoint_inputs(self, job, photos):
+        """S13: (version tag, inputs digest) when this attempt may reuse or save a checkpoint, else (None, None).
+        Only after the frames are final: downloaded photos, or a video's extracted frames."""
+        if "checkpoint" not in job:  # a server that predates S13
+            return None, None
+        version = self.checkpoint_version()
+        if version is None:
+            print(f"Capture {job['id']}: aligner version unknown; alignment checkpoints are off.", flush=True)
+            return None, None
+        try:
+            return version, load_checkpoint().inputs_digest(photos)
+        except Exception as exc:  # never fail a capture over the shortcut
+            print(f"Capture {job['id']}: alignment checkpoints are off ({type(exc).__name__}: {exc}).", flush=True)
+            return None, None
+
+    def restore_checkpoint(self, job, root, lease_lost, *, version, inputs, frames):
+        """S13: downloads and verifies the checkpoint the claim advertised. Returns the restored directory,
+        or None to align from scratch. Only a lost lease is fatal."""
+        advert = job.get("checkpoint")
+        if not isinstance(advert, dict):
+            return None
+        if (advert.get("backend"), advert.get("version"), advert.get("inputs")) != (self.backend, version, inputs):
+            print(f"Capture {job['id']}: the saved alignment was made from other inputs or by another pipeline; "
+                  "aligning from scratch.", flush=True)
+            return None
+        size = advert.get("bytes")
+        archive, restored = root / "checkpoint.tar.gz", root / "checkpoint"
+        try:
+            if type(size) is not int or not 0 < size <= MAX_CHECKPOINT_BYTES:
+                raise RuntimeError(f"advertised size {size!r} is out of range")
+            if lease_lost.is_set():
+                raise RuntimeError("The processing lease was lost.")
+            self.download(f"{job['id']}/checkpoint", archive, job["lease"], size, label="checkpoint")
+            manifest = load_checkpoint().restore(archive, restored, backend=self.backend, version=version,
+                                                 inputs=inputs, frames=frames)
+            print(f"Capture {job['id']}: reusing the saved alignment ({manifest['registered']}/{frames} frames).", flush=True)
+            return restored
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+                if exc.code in (401, 403, 409):
+                    lease_lost.set()
+            if lease_lost.is_set():
+                raise RuntimeError("The processing lease was lost.") from exc
+            reason = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else f"{type(exc).__name__}: {exc}"
+        finally:
+            archive.unlink(missing_ok=True)
+        shutil.rmtree(restored, ignore_errors=True)
+        print(f"Capture {job['id']}: the saved alignment is unusable ({reason}); aligning from scratch.", flush=True)
+        return None
+
+    def save_checkpoint(self, job_id, lease, root, lease_lost, *, version, inputs, frames, registered, model, metadata):
+        """S13: best-effort upload of a fresh alignment, while `training`, so a retry can skip it.
+        Only a lost lease is fatal; otherwise a retry simply aligns again."""
+        archive = root / "checkpoint-upload.tar.gz"
+        try:
+            if not Path(model).resolve().is_relative_to(root.resolve()):
+                raise RuntimeError("the sparse model is outside the working directory")
+            size = load_checkpoint().pack(archive, backend=self.backend, version=version, inputs=inputs,
+                                          frames=frames, registered=registered, model=model, metadata=metadata)
+            if size > MAX_CHECKPOINT_BYTES:
+                raise RuntimeError(f"{size} bytes is over the {MAX_CHECKPOINT_BYTES // (1024 * 1024)} MB limit")
+            self.upload_result(job_id, lease, archive, lease_lost, endpoint="checkpoint",
+                               retry_delays=self.retry_delays[:2], probe_status="training",
+                               headers={"X-Checkpoint-Backend": self.backend, "X-Checkpoint-Version": version,
+                                        "X-Checkpoint-Inputs": inputs})
+            print(f"Capture {job_id}: alignment checkpoint saved ({size} bytes).", flush=True)
+        except Exception as exc:
+            if lease_lost.is_set():
+                raise
+            # Includes HTTP 404 from a server that predates checkpoints, and 400/413 rejections.
+            print(f"Capture {job_id}: alignment checkpoint not saved ({type(exc).__name__}: {exc}); "
+                  "a retry will align again.", flush=True)
+        finally:
+            archive.unlink(missing_ok=True)
+
+    def reuse_nerfstudio_alignment(self, photos, dataset, restored, links, run):
+        """S13: rebuilds ns-process-data's output from a restored COLMAP model with --skip-colmap.
+
+        ns-process-data copies frames as frame_00001… and, under --skip-colmap, maps the model's image names
+        through that renaming. The model came from a run over these same frames, so it already names the
+        copies: linking the frames under those names makes the mapping the identity. The regenerated
+        transforms.json must then equal the checkpoint's, or the caller aligns from scratch."""
+        checkpoint = load_checkpoint()
+        links.mkdir()
+        for index, frame in enumerate(checkpoint.frame_files(photos)):
+            (links / f"frame_{index + 1:05d}{frame.suffix}").symlink_to(frame)
+        shutil.copytree(restored / "model", dataset / "colmap/sparse/0")
+        run(["ns-process-data", "images", "--data", str(links), "--output-dir", str(dataset), "--skip-colmap"],
+            dataset.parent / "alignment.log")
+        regenerated = json.loads((dataset / "transforms.json").read_text())
+        if not checkpoint.same_json(regenerated, json.loads((restored / "transforms.json").read_text())):
+            raise RuntimeError("the regenerated transforms.json differs from the saved one")
 
     def prune_recovery(self):
         files = sorted((path for path in self.recovery_dir.glob("*.ply") if path.is_file()),
@@ -613,11 +746,37 @@ class Worker:
                         self.make_preview(job_id, lease, root, photos, run, lease_lost)
                     status("aligning")
                 dataset, outputs, exported = root / "dataset", root / "outputs", root / "export"
+                # S13 (spec §7.14): a verified checkpoint of these exact frames replaces COLMAP. The stage is
+                # still `aligning` (ADR-0005), and any problem with it means a full alignment instead.
+                version, inputs = self.checkpoint_inputs(job, photos)
+                restored = (self.restore_checkpoint(job, root, lease_lost, version=version, inputs=inputs,
+                                                    frames=frame_count) if inputs else None)
+
+                def from_scratch(exc):
+                    if lease_lost.is_set():
+                        raise exc
+                    print(f"Capture {job_id}: reusing the saved alignment failed ({exc}); aligning from scratch.", flush=True)
+                    shutil.rmtree(dataset, ignore_errors=True)
+
+                def save(registered, model, metadata):
+                    if inputs and restored is None:  # a reused alignment is already the saved one
+                        self.save_checkpoint(job_id, lease, root, lease_lost, version=version, inputs=inputs,
+                                             frames=frame_count, registered=registered, model=model, metadata=metadata)
+
                 if self.backend == "brush":
-                    run([sys.executable, str(Path(__file__).with_name("mac_pipeline.py")),
-                         str(photos), str(dataset), "--max-resolution", str(self.max_resolution)], root / "alignment.log")
+                    align = [sys.executable, str(Path(__file__).with_name("mac_pipeline.py")),
+                             str(photos), str(dataset), "--max-resolution", str(self.max_resolution)]
+                    if restored is not None:
+                        try:
+                            run([*align, "--reuse", str(restored)], root / "alignment.log")
+                        except RuntimeError as exc:
+                            from_scratch(exc)
+                            restored = None
+                    if restored is None:
+                        run(align, root / "alignment.log")
                     alignment = json.loads((dataset / "alignment.json").read_text())
                     status("training", registered=alignment["registered"])
+                    save(alignment["registered"], dataset / str(alignment.get("model") or ""), dataset / "alignment.json")
                     exported.mkdir()
                     run([self.brush, str(dataset / "undistorted"),
                          "--total-steps", str(self.iterations), "--max-resolution", str(self.max_resolution),
@@ -626,12 +785,20 @@ class Worker:
                          "--export-name", "result.ply"], root / "training.log", cwd=root)
                     status("exporting")
                 else:
-                    run(["ns-process-data", "images", "--data", str(photos), "--output-dir", str(dataset)], root / "alignment.log")
+                    if restored is not None:
+                        try:
+                            self.reuse_nerfstudio_alignment(photos, dataset, restored, root / "checkpoint-frames", run)
+                        except (RuntimeError, OSError, ValueError) as exc:
+                            from_scratch(exc)
+                            restored = None
+                    if restored is None:
+                        run(["ns-process-data", "images", "--data", str(photos), "--output-dir", str(dataset)], root / "alignment.log")
                     transforms = json.loads((dataset / "transforms.json").read_text())
                     registered = len(transforms.get("frames", []))
                     if registered < max(8, int(frame_count * 0.6)):
                         raise RuntimeError("Too few photos could be aligned. Add overlapping views and avoid blur, mirrors, and moving subjects.")
                     status("training", registered=registered)
+                    save(registered, dataset / "colmap/sparse/0", dataset / "transforms.json")
                     run(["ns-train", "splatfacto", "--data", str(dataset), "--output-dir", str(outputs),
                          "--max-num-iterations", str(self.iterations), "--vis", "tensorboard",
                          "--viewer.quit-on-train-completion", "True"], root / "training.log")

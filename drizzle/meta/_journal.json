@@ -57,6 +57,13 @@
       "when": 1796573396876,
       "tag": "0007_lod_tier",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796586869602,
+      "tag": "0008_stage_checkpoints",
+      "breakpoints": true
     }
   ]
 }

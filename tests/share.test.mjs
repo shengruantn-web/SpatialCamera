@@ -302,6 +302,27 @@ test('the PLY download is served only with the owner opt-in', async () => {
   assert.equal((await pub(`/s/${link.token}/download`)).status, 404);
 });
 
+// S13 (spec §7.14): the capture's alignment checkpoint is the worker's, never a share's.
+test('a shared capture never exposes its alignment checkpoint', async () => {
+  const id = await readyCapture();
+  const checkpointKey = `${id}/checkpoints/alignment.${randomUUID()}.tar.gz`;
+  const checkpoint = Buffer.from('checkpoint-bytes-for-tests');
+  await bucket.put(checkpointKey, checkpoint);
+  await db.prepare('UPDATE captures SET checkpoint_key=?,checkpoint_bytes=?,checkpoint_backend=?,checkpoint_version=?,checkpoint_inputs=? WHERE id=?')
+    .bind(checkpointKey, checkpoint.length, 'brush', 'mac-colmap-1', 'a'.repeat(64), id).run();
+  const { token } = await createShare(id, { allow_download: true });
+  const infoText = JSON.stringify(await (await pub(`/s/${token}/info`)).json());
+  for (const secret of ['checkpoint', 'alignment', 'mac-colmap']) assert.ok(!infoText.includes(secret), `info leaks ${secret}`);
+  for (const path of [`/s/${token}/checkpoint`, `/s/${token}/info/checkpoint`, `/s/${token}/scene/checkpoint`]) {
+    const response = await pub(path);
+    assert.equal(response.status, 404, path);
+    assert.ok(!Buffer.from(await response.arrayBuffer()).equals(checkpoint), `${path} served the checkpoint`);
+  }
+  for (const path of [`/s/${token}/scene`, `/s/${token}/download`]) {
+    assert.ok(!Buffer.from(await (await pub(path)).arrayBuffer()).equals(checkpoint), `${path} served the checkpoint`);
+  }
+});
+
 test('revoked, unknown, malformed and non-ready links are 404 on every route, immediately', async () => {
   const id = await readyCapture();
   const { token, share } = await createShare(id, { allow_download: true });

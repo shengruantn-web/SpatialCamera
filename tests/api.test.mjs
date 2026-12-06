@@ -240,7 +240,7 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     const bucket = await fresh.getR2Bucket('BUCKET');
     await bucket.put('legacy/result.ply', splat(7));
     await bucket.put('legacy/images/img', png);
-    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */]);
+    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */, '0008_stage_checkpoints.sql' /* S13 */]);
     assert.deepEqual(await applyMigrations(db), []);
     const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'").all()).results.map(r => r.name).sort();
     assert.deepEqual(indexes, ['captures_gc_pending_idx', 'captures_owner_created_idx', 'captures_status_created_idx', 'captures_status_updated_idx', 'images_capture_uploaded_idx', 'shares_capture_created_idx', 'shares_token_hash_idx' /* S8 */]);
@@ -256,6 +256,9 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     // S12: nor a coarse LOD.
     const lod = await db.prepare("SELECT lod_key,lod_bytes FROM captures WHERE id='legacy'").first();
     assert.deepEqual({ ...lod }, { lod_key: null, lod_bytes: null });
+    // S13: legacy captures have no alignment checkpoint.
+    const checkpoint = await db.prepare("SELECT checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs FROM captures WHERE id='legacy'").first();
+    assert.deepEqual({ ...checkpoint }, { checkpoint_key: null, checkpoint_bytes: null, checkpoint_backend: null, checkpoint_version: null, checkpoint_inputs: null });
     const get = (path, method = 'GET') => fresh.dispatchFetch(`http://localhost/api/${path}`, { method, headers: { 'oai-authenticated-user-email': owner } });
     const detail = await (await get('captures/legacy')).json();
     assert.equal(detail.capture.uploaded_count, 1, 'past uploading, uploaded_count reads as image_count');
@@ -1153,4 +1156,101 @@ test("failure, expiry and a new claim clear the LOD; GC deletes it; another atte
   assert.equal((await worker(`${first.id}/result.lod.spz`, 'PUT', lodFixture(), first.lease)).status, 409);
   await settle();
   assert.deepEqual(await lodKeys(capture.id), []);
+});
+
+// ---- S13: alignment checkpoints (PRD R3.6, spec §7.14) -----------------------------------------
+const checkpointHeaders = (lease, { backend = 'brush', version = 'mac-colmap-1@1600', inputs = 'ab'.repeat(32) } = {}) => ({
+  authorization: `Bearer ${token}`, 'x-job-lease': lease, 'x-checkpoint-backend': backend, 'x-checkpoint-version': version, 'x-checkpoint-inputs': inputs,
+});
+const putCheckpoint = (id, body, lease, meta) => request(`worker/${id}/checkpoint`, 'PUT', body, checkpointHeaders(lease, meta));
+const checkpointFixture = text => gzipSync(Buffer.from(`checkpoint archive ${text}`.padEnd(600, '.')));
+const checkpointKeys = id => listKeys(`${id}/checkpoints/`);
+const checkpointRow = async id => ({ ...await (await mf.getD1Database('DB')).prepare('SELECT checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs FROM captures WHERE id=?').bind(id).first() });
+
+test('a checkpoint is recorded after alignment under the live lease, replaced by the newest, and offered to the next claim', async () => {
+  const { capture, job } = await queuedAndClaimed();
+  assert.equal(job.checkpoint, null, 'a capture with no checkpoint advertises null');
+  const first = checkpointFixture('first');
+  assert.equal((await putCheckpoint(job.id, first, job.lease)).status, 409, 'not before alignment has finished');
+  assert.equal((await worker(`${job.id}/checkpoint`, 'GET', null, job.lease)).status, 404, 'nothing to download yet');
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'training' }, job.lease)).status, 200);
+  assert.equal((await putCheckpoint(job.id, first, 'other-lease')).status, 409);
+  assert.equal((await request(`worker/${job.id}/checkpoint`, 'PUT', first, { 'x-job-lease': job.lease })).status, 401, 'workers only');
+  for (const meta of [{ backend: 'gsplat' }, { backend: '' }, { version: '' }, { version: 'a b' }, { version: 'x'.repeat(65) }, { inputs: 'AB'.repeat(32) }, { inputs: 'ab' }]) {
+    assert.equal((await putCheckpoint(job.id, first, job.lease, meta)).status, 400, JSON.stringify(meta));
+  }
+  assert.equal((await request(`worker/${job.id}/checkpoint`, 'PUT', first, { authorization: `Bearer ${token}`, 'x-job-lease': job.lease })).status, 400, 'metadata is required');
+  assert.equal((await putCheckpoint(job.id, Buffer.from('a plain tar is not accepted, gzip only'), job.lease)).status, 400);
+  const oversized = await putCheckpoint(job.id, Buffer.alloc(64 * 1024 * 1024 + 1), job.lease)
+    .then(response => response.status, error => error?.cause?.code ?? error?.code ?? String(error));
+  assert.ok([413, 'ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'].includes(oversized), `oversized checkpoint refused (got ${oversized})`);
+  assert.deepEqual(await checkpointKeys(capture.id), [], 'nothing was stored');
+  assert.equal((await view(capture.id)).status, 'training', 'a refused checkpoint does not end the attempt');
+
+  assert.equal((await putCheckpoint(job.id, first, job.lease)).status, 200);
+  const replacement = checkpointFixture('replacement, a little longer');
+  await worker(`${job.id}/status`, 'PATCH', { status: 'exporting' }, job.lease);
+  assert.equal((await putCheckpoint(job.id, replacement, job.lease, { inputs: 'cd'.repeat(32) })).status, 200, 'exporting is still after alignment');
+  const keys = await checkpointKeys(capture.id);
+  assert.equal(keys.length, 1, 'the replaced checkpoint is deleted');
+  assert.match(keys[0], new RegExp(`^${capture.id}/checkpoints/alignment\\.[0-9a-f-]{36}\\.tar\\.gz$`));
+  assert.deepEqual(await checkpointRow(capture.id), { checkpoint_key: keys[0], checkpoint_bytes: replacement.length, checkpoint_backend: 'brush', checkpoint_version: 'mac-colmap-1@1600', checkpoint_inputs: 'cd'.repeat(32) });
+
+  const served = await worker(`${job.id}/checkpoint`, 'GET', null, job.lease);
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get('content-type'), 'application/gzip');
+  assert.equal(served.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await served.arrayBuffer()), replacement);
+  assert.equal((await worker(`${job.id}/checkpoint`, 'GET', null, 'other-lease')).status, 409);
+  // Owners never see it: no route serves it and their JSON holds no trace of it.
+  for (const path of [`captures/${capture.id}/checkpoint`, `captures/${capture.id}/checkpoints`]) assert.equal((await request(path)).status, 404, path);
+  const ownerText = JSON.stringify(await (await request(`captures/${capture.id}`)).json()) + JSON.stringify(await (await request('captures')).json());
+  for (const secret of ['checkpoint', 'mac-colmap', 'cd'.repeat(32)]) assert.ok(!ownerText.includes(secret), `owner JSON leaks ${secret}`);
+
+  // The attempt fails: the checkpoint is the capture's, so failure, attempt GC and resubmit keep it.
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'failed', error: 'Out of memory.' }, job.lease)).status, 200);
+  await gcRun();
+  assert.deepEqual(await checkpointKeys(capture.id), keys);
+  assert.equal((await request(`captures/${capture.id}/submit`, 'POST')).status, 200);
+  assert.equal((await checkpointRow(capture.id)).checkpoint_key, keys[0], 'resubmit keeps it');
+  const retry = await claim(capture.id);
+  assert.deepEqual(retry.checkpoint, { backend: 'brush', version: 'mac-colmap-1@1600', inputs: 'cd'.repeat(32), bytes: replacement.length });
+  assert.ok(!JSON.stringify(retry).includes(keys[0]), 'the claim never names the R2 key');
+  assert.equal((await worker(`${job.id}/checkpoint`, 'GET', null, job.lease)).status, 409, 'the old lease cannot read it');
+  const again = await worker(`${retry.id}/checkpoint`, 'GET', null, retry.lease);
+  assert.equal(again.status, 200, 'the retry may download it while aligning');
+  assert.deepEqual(Buffer.from(await again.arrayBuffer()), replacement);
+  assert.equal((await putCheckpoint(retry.id, first, job.lease)).status, 409, 'the old lease cannot replace it');
+
+  // Publishing and the GC that follows leave it alone; deleting the capture removes it.
+  await toExporting(retry);
+  assert.equal((await worker(`${retry.id}/result`, 'PUT', splat(13), retry.lease)).status, 200);
+  await settle();
+  await gcRun();
+  assert.deepEqual(await checkpointKeys(capture.id), keys);
+  assert.equal((await request(`captures/${capture.id}`, 'DELETE')).status, 200);
+  assert.deepEqual(await listKeys(`${capture.id}/`), [], 'the purge covers checkpoints/');
+});
+
+test('a checkpoint whose lease expires mid-upload is not recorded; the capture keeps its previous one', async () => {
+  const { capture, job } = await queuedAndClaimed();
+  await worker(`${job.id}/status`, 'PATCH', { status: 'training' }, job.lease);
+  const kept = checkpointFixture('kept');
+  assert.equal((await putCheckpoint(job.id, kept, job.lease)).status, 200);
+  const recorded = await checkpointRow(capture.id);
+
+  const late = checkpointFixture('late');
+  const held = heldRequest(`worker/${capture.id}/checkpoint`, checkpointHeaders(job.lease, { inputs: 'ef'.repeat(32) }), late.length);
+  held.send(late.subarray(0, 40));
+  await settle();
+  // The worker stopped heartbeating: its lease is stale by the time the upload completes.
+  await (await mf.getD1Database('DB')).prepare('UPDATE captures SET updated_at=? WHERE id=?').bind(Date.now() - 11 * 60_000, capture.id).run();
+  held.send(late.subarray(40));
+  held.end();
+  assert.equal((await held.response).status, 409);
+  assert.deepEqual(await checkpointRow(capture.id), recorded, 'the previous checkpoint stays recorded');
+  assert.deepEqual(await checkpointKeys(capture.id), [recorded.checkpoint_key], 'the unrecorded upload was deleted');
+  const failed = await view(capture.id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /stopped responding/);
 });
