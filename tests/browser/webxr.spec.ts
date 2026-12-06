@@ -1,4 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+// The shared fixture keeps the run offline (local sample scene, no fonts, other hosts blocked).
+import { test, expect, openStudio } from './fixtures';
 
 /**
  * S16 (R5.5, spec §7.15): the "View in VR" button against a stubbed `navigator.xr`, so no headset is needed.
@@ -90,7 +92,7 @@ async function start(page: Page, mode: XrStub) {
   // Spark reports initialisation errors with alert(); there must be none.
   page.on('dialog', dialog => { problems.push(`dialog: ${dialog.message()}`); void dialog.dismiss(); });
   await stubXr(page, mode);
-  await page.goto('/');
+  await openStudio(page); // waits for hydration, so the first click is not lost
   await expect(page.getByRole('application', { name: /Interactive 3D scene/ })).toBeAttached({ timeout: 30000 });
   await openScene(page, 'vr');
   return problems;

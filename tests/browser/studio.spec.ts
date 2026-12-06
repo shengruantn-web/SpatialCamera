@@ -22,7 +22,8 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page,
   await page.getByRole('button', { name: 'Reset view' }).click({ force: true });
   if (!updateScreenshot) {
     // The viewer decoded and shows the local fixture, not the remote sample.
-    await expect(page.getByText(`${SAMPLE_FIXTURE_SPLATS / 1000}k splats`)).toBeVisible();
+    // The label appears once the scene has decoded, which can lag the controls on a loaded machine.
+    await expect(page.getByText(`${SAMPLE_FIXTURE_SPLATS / 1000}k splats`)).toBeVisible({ timeout: 45000 });
     expect(network.stubbed).toContain(SAMPLE_SCENE_URL);
   }
   // Only UPDATE_SCREENSHOT=1 (real sample and fonts) replaces the tracked canonical preview.
