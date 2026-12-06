@@ -295,7 +295,7 @@ test('keep video: the owner keeps the original after publishing, and share links
     if (['/video', '/video.mov', '/source'].includes(suffix)) assert.equal(response.status, 404);
   }
   const info = await (await pub(`${base}/info`)).json();
-  assert.deepEqual(Object.keys(info).sort(), ['download', 'download_bytes', 'format', 'name', 'scene_bytes']);
+  assert.deepEqual(Object.keys(info).sort(), ['download', 'download_bytes', 'format', 'lod_bytes', 'name', 'scene_bytes']);
   assert.equal((await request(`captures/${id}`, 'DELETE')).status, 200);
   assert.deepEqual(await listKeys(`${id}/`), [], 'deleting the capture removes the kept video');
 });

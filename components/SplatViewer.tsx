@@ -2,12 +2,13 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Expand, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle } from "lucide-react";
 import type { SplatMesh } from "@sparkjsdev/spark";
-import type { WebGLRenderer } from "three";
-import { attemptController, describeFailure, DownloadError, EngineError, openScene, sceneOutcome, type Download } from "../lib/scene";
+import type { Vector3, WebGLRenderer } from "three";
+import { attemptController, describeFailure, DownloadError, EngineError, openScene, progressText, sceneOutcome, type Download, type LoadPhase } from "../lib/scene";
 import { applyKeyAction, keyAction, KEY_SHORTCUTS, KEYBOARD_HELP } from "../lib/viewer-keys";
 /** `fallbackUrl`: loaded instead when `url` downloads but cannot be decoded (the PLY behind an SPZ). */
 /** `caption` (S8): the line under the name; defaults to "Your captured world". `preview` (S11): a rough draft. */
-export type SceneSource = { url?: string; fallbackUrl?: string; file?: File; name: string; sample?: boolean; caption?: string; preview?: boolean };
+/** `lodUrl` (S12): a coarse LOD shown first while `url` downloads behind it; if it fails, `url` loads as usual. */
+export type SceneSource = { url?: string; fallbackUrl?: string; lodUrl?: string; file?: File; name: string; sample?: boolean; caption?: string; preview?: boolean };
 
 type EngineEvents = { onLost: () => void; onRestored: () => void };
 /**
@@ -124,9 +125,9 @@ type Engine = Awaited<ReturnType<typeof createEngine>>;
 function discard(mesh: SplatMesh) {
   mesh.initialized.then(() => mesh.dispose(), () => mesh.dispose());
 }
-const megabytes = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
-type ViewState = { loading: boolean; error: string; retry: boolean; count: number; loaded: number; total: number; received: boolean; notice: string };
-const opening: ViewState = { loading: true, error: "", retry: false, count: 0, loaded: 0, total: 0, received: false, notice: "" };
+// `phase` (S12): what is downloading; "detail" while a coarse LOD is on screen and the full scene loads behind it.
+type ViewState = { loading: boolean; error: string; retry: boolean; count: number; loaded: number; total: number; received: boolean; notice: string; phase: LoadPhase };
+const opening: ViewState = { loading: true, error: "", retry: false, count: 0, loaded: 0, total: 0, received: false, notice: "", phase: "scene" };
 const FALLBACK_NOTICE = "The compact SPZ could not be decoded, so the full PLY is loading instead (a larger download).";
 
 export default function SplatViewer({ source }: { source: SceneSource }) {
@@ -167,21 +168,18 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   }, [generation]);
   useEffect(() => {
     let alive = true;
-    let pending: SplatMesh | null = null;
-    // Stops the scene download when the source changes, the engine is rebuilt, or the viewer unmounts.
+    // Meshes handed to Spark but not on screen; whoever drops one disposes it once its load settles.
+    const pending = new Set<SplatMesh>();
+    // Stops every download of this load (the LOD's and the full scene's) when the source changes, the engine
+    // is rebuilt, or the viewer unmounts.
     const abort = new AbortController();
+    // The camera pose the last framing left; null until something is on screen.
+    let framed: { position: Vector3; target: Vector3; radius: number } | null = null;
     // Reset the loading state when synchronizing a new external WebGL scene.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setState(opening); setRotating(false); controls.current = null;
-    async function load(created: Promise<Engine>, url = source.url): Promise<void> {
-      const { THREE, SplatMesh, renderer, scene, camera, orbit, requestRender, show, setReset } = await created;
-      if (!alive) return;
-      orbit.autoRotate = false;
-      show(null); setReset(null); // never leave the previous scene on screen under the new name
-      renderer.domElement.setAttribute("aria-label", `Interactive 3D scene: ${source.name}`);
-      renderer.domElement.setAttribute("aria-describedby", helpId);
-      const bytes = source.file ? await source.file.arrayBuffer() : undefined;
-      if (!alive) return;
+    /** Downloads (or reads) one scene into a mesh and waits for Spark to settle it. Null once this load is gone. */
+    async function decode({ SplatMesh }: Engine, url: string | undefined, phase: LoadPhase) {
       // Real byte counts as Spark reads the stream (ADR-0005). Updates are coalesced to whole percents (or
       // 256 KB steps when the length is unknown) so a fast stream does not re-render per chunk.
       let step = -1;
@@ -189,42 +187,50 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
         const next = done ? Infinity : total ? Math.floor(loaded / total * 100) : Math.floor(loaded / 262144);
         if (!alive || next === step) return;
         step = next;
-        setState(current => ({ ...current, loaded, total, received: done }));
+        setState(current => ({ ...current, phase, loaded, total, received: done }));
       };
       let download: Download | null = null;
       let attempt: AbortController | null = null;
       let mesh: SplatMesh;
-      if (bytes) mesh = new SplatMesh({ fileBytes: bytes, fileName: source.file!.name });
-      else {
+      if (source.file) {
+        const bytes = await source.file.arrayBuffer();
+        if (!alive) return null;
+        mesh = new SplatMesh({ fileBytes: bytes, fileName: source.file.name });
+      } else {
         if (!url) throw new Error("No scene to load.");
         attempt = attemptController(abort.signal);
         const opened = await openScene(url, attempt.signal, onBytes);
-        if (!alive) { void opened.stream.cancel().catch(() => {}); return; }
+        if (!alive) { void opened.stream.cancel().catch(() => {}); return null; }
         download = opened.download;
         mesh = new SplatMesh({ stream: opened.stream, streamLength: opened.streamLength, fileName: opened.fileName });
       }
-      pending = mesh;
+      pending.add(mesh);
       // Spark's example is camera-down; Nerfstudio exports Z-up.
       if (source.sample) mesh.rotation.x = Math.PI;
       else if (!source.file) mesh.rotation.x = -Math.PI / 2;
       let decodeError: unknown = null;
       try { await mesh.initialized; } catch (error) { decodeError = error; }
-      if (!alive) return; // the cleanup discards it
+      if (!alive) return null; // the cleanup discards it
       const failure = (download as Download | null)?.failure;
-      const outcome = sceneOutcome({ failure, decodeError, url, fallbackUrl: source.fallbackUrl });
-      // Spark holds the stream locked, so close this attempt's connection through its own signal; the
-      // PLY fallback below gets a fresh attempt.
-      if (outcome !== "show") attempt?.abort();
-      if (outcome === "download-error") throw new DownloadError(String(failure));
-      if (outcome === "decode-error") throw decodeError;
-      if (outcome === "fallback") {
-        // An SPZ that arrived whole but will not decode: show the PLY archive instead, and say so.
-        discard(mesh); pending = null;
-        console.warn("SPZ decode failed; loading the PLY instead.", decodeError);
-        setState({ ...opening, notice: FALLBACK_NOTICE });
-        return load(created, source.fallbackUrl);
+      // The LOD has no fallback of its own: the full scene behind it is the fallback.
+      const outcome = sceneOutcome({ failure, decodeError, url, fallbackUrl: phase === "coarse" ? undefined : source.fallbackUrl });
+      if (outcome !== "show") {
+        // Spark holds the stream locked, so close this attempt's connection through its own signal; whatever
+        // loads next gets a fresh attempt.
+        attempt?.abort();
+        pending.delete(mesh); discard(mesh);
       }
-      pending = null;
+      return { mesh, outcome, failure, decodeError };
+    }
+    /**
+     * Puts a decoded mesh on screen (disposing the one it replaces) and frames it, unless the camera has left the
+     * coarse LOD's framing (dragged, zoomed, panned, moved by keys or rotating): full detail then appears under
+     * the user's view. The tolerance absorbs the rounding OrbitControls adds on every update.
+     */
+    function place({ THREE, scene, camera, orbit, requestRender, show, setReset }: Engine, mesh: SplatMesh) {
+      const keepView = framed !== null && (orbit.autoRotate || camera.position.distanceTo(framed.position) > framed.radius * 1e-4
+        || orbit.target.distanceTo(framed.target) > framed.radius * 1e-4);
+      pending.delete(mesh);
       show(mesh);
       scene.updateMatrixWorld(true);
       const box = mesh.getBoundingBox().applyMatrix4(mesh.matrixWorld);
@@ -237,29 +243,81 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
         camera.near = Math.max(radius / 1000, 0.001); camera.far = radius * 100; camera.updateProjectionMatrix();
         orbit.minDistance = radius * 0.03; orbit.maxDistance = radius * 10; orbit.update();
       };
-      reset(); setReset(reset); controls.current = { reset, rotate: value => { orbit.autoRotate = value; requestRender(); } };
+      if (!keepView) { reset(); framed = { position: camera.position.clone(), target: orbit.target.clone(), radius }; }
+      setReset(reset); controls.current = { reset, rotate: value => { orbit.autoRotate = value; requestRender(); } };
       requestRender();
-      setState(current => ({ ...opening, loading: false, count: mesh.packedSplats?.numSplats ?? 0, notice: current.notice }));
+    }
+    async function load(created: Promise<Engine>): Promise<void> {
+      const engine = await created;
+      if (!alive) return;
+      const { renderer, orbit, show, setReset } = engine;
+      orbit.autoRotate = false;
+      show(null); setReset(null); // never leave the previous scene on screen under the new name
+      renderer.domElement.setAttribute("aria-label", `Interactive 3D scene: ${source.name}`);
+      renderer.domElement.setAttribute("aria-describedby", helpId);
+      // S12 (spec §7.13): a small coarse LOD first, so the scene appears within a second or two. Any problem
+      // with it only means waiting for the full scene, exactly as without one.
+      if (source.lodUrl && !source.file) {
+        let reason: unknown;
+        try {
+          const lod = await decode(engine, source.lodUrl, "coarse");
+          if (!lod) return;
+          if (lod.outcome === "show") {
+            place(engine, lod.mesh);
+            const count = lod.mesh.packedSplats?.numSplats ?? 0;
+            setState({ ...opening, loading: false, phase: "detail", count });
+          } else reason = lod.failure ?? lod.decodeError;
+        } catch (error) { reason = error; }
+        if (!alive) return;
+        if (framed === null) {
+          console.warn("The coarse LOD could not be shown; loading the full scene.", reason);
+          setState(opening);
+        }
+      }
+      const phase = framed === null ? "scene" : "detail";
+      let url = source.url;
+      for (;;) {
+        const result = await decode(engine, url, phase);
+        if (!result) return;
+        const { mesh, outcome, failure, decodeError } = result;
+        if (outcome === "download-error") throw new DownloadError(String(failure));
+        if (outcome === "decode-error") throw decodeError;
+        if (outcome === "show") {
+          place(engine, mesh);
+          setState(current => ({ ...opening, loading: false, count: mesh.packedSplats?.numSplats ?? 0, notice: current.notice }));
+          return;
+        }
+        // An SPZ that arrived whole but will not decode: load the PLY archive instead (behind the LOD, if one
+        // is on screen), and say so.
+        console.warn("SPZ decode failed; loading the PLY instead.", decodeError);
+        url = source.fallbackUrl;
+        setState(current => ({ ...current, loaded: 0, total: 0, received: false, notice: FALLBACK_NOTICE }));
+      }
     }
     const created = engine.current;
     (created ? load(created) : Promise.reject(new Error("Viewer is not mounted."))).catch(error => {
-      if (pending) { discard(pending); pending = null; }
+      for (const mesh of pending) discard(mesh);
+      pending.clear();
       if (!alive) return;
+      // A coarse LOD already on screen goes too (and stops any rotation the disabled controls could not stop):
+      // the error stands alone, as it does without a LOD.
+      controls.current = null; setRotating(false);
+      created?.then(({ orbit, show, setReset }) => { if (alive) { orbit.autoRotate = false; show(null); setReset(null); } }, () => {});
       setState({ ...opening, loading: false, ...describeFailure(error, Boolean(source.fallbackUrl)) });
     });
     return () => {
       alive = false; controls.current = null;
       abort.abort();
-      if (pending) { discard(pending); pending = null; }
+      for (const mesh of pending) discard(mesh);
+      pending.clear();
     };
   }, [source, generation, helpId]);
   const downloading = state.loading && !source.file && state.loaded > 0;
   const decoding = downloading && state.received;
-  const message = source.file ? "Reading your file…" : !downloading ? "Opening your scene…" : decoding ? "Preparing your scene…"
-    : state.total ? `Downloading · ${megabytes(state.loaded)} of ${megabytes(state.total)}` : `Downloading · ${megabytes(state.loaded)}`;
-  // What a screen reader hears: no byte counts (they would be re-announced constantly), quarters at most.
-  const spoken = source.file ? "Reading your file" : !downloading ? "Opening your scene" : decoding ? "Preparing your scene"
-    : state.total ? `Downloading your scene, ${Math.floor(state.loaded / state.total * 4) * 25}%` : "Downloading your scene";
+  // What a screen reader hears (`spoken`) has no byte counts: they would be re-announced constantly.
+  const { text: message, spoken } = source.file ? { text: "Reading your file…", spoken: "Reading your file" } : progressText(state.phase, state);
+  // S12: a coarse LOD is on screen and usable while the full scene downloads behind it.
+  const detail = state.phase === "detail" && !state.loading && !state.error;
   const blocked = state.loading || !!state.error || lost;
   return <div className="viewer" ref={frame}>
     <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
@@ -277,8 +335,10 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
           <span role="status">{state.notice && <span className="viewer-notice">{state.notice} </span>}<span className="sr-only">{spoken}</span><span aria-hidden="true">{message}</span></span>
           {downloading && !decoding && state.total > 0 && <progress value={state.loaded} max={state.total} aria-label="Scene download progress" />}</div>}
         {state.error && <div className="viewer-message error" role="alert"><AlertCircle size={25} aria-hidden="true" /><span>{state.error}</span>{state.retry && <button type="button" onClick={reload}>Reload scene</button>}</div>}
+        {detail && <div className="viewer-detail"><span role="status">{state.notice && <span className="viewer-notice">{state.notice} </span>}<span className="sr-only">{spoken}</span><span aria-hidden="true">{message}</span></span>
+          {state.loaded > 0 && !state.received && state.total > 0 && <progress value={state.loaded} max={state.total} aria-label="Full detail download progress" />}</div>}
       </>}
-    <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
+    <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && !detail && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
       <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => { const promise = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen(); promise?.catch(() => {}); }}><Expand size={16} /></button></div>
     </div>
     {!blocked && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : "Drag to orbit · Scroll to zoom · Right-drag to pan"}</div>}

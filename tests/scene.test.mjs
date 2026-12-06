@@ -135,3 +135,31 @@ test('a failure is described by where it came from, not by its message (round 3,
   assert.match(scene.describeFailure(new Error('WebGL texture too large for this SPZ'), true).error, /Neither the compact SPZ nor the full PLY/);
   assert.match(scene.describeFailure(new Error('bad file'), false).error, /could not be decoded/);
 });
+
+test('progress text names what is downloading, in real megabytes, and speaks in quarters (S12, ADR-0005)', () => {
+  const mb = 1024 * 1024;
+  const at = (phase, loaded, total = 0, received = false) => scene.progressText(phase, { loaded, total, received });
+  assert.equal(scene.megabytes(1.25 * mb), '1.3 MB');
+  // A plain load reads as before S12.
+  assert.deepEqual(at('scene', 0), { text: 'Opening your scene…', spoken: 'Opening your scene' });
+  assert.deepEqual(at('scene', 2 * mb, 8 * mb), { text: 'Downloading · 2.0 MB of 8.0 MB', spoken: 'Downloading your scene, 25%' });
+  assert.deepEqual(at('scene', 3 * mb), { text: 'Downloading · 3.0 MB', spoken: 'Downloading your scene' });
+  assert.deepEqual(at('scene', 8 * mb, 8 * mb, true), { text: 'Preparing your scene…', spoken: 'Preparing your scene' });
+  // The coarse LOD is a first look, never presented as the scene itself.
+  assert.deepEqual(at('coarse', 0), { text: 'Opening your scene…', spoken: 'Opening your scene' });
+  assert.deepEqual(at('coarse', 0.4 * mb, 0.8 * mb), { text: 'Downloading a first look · 0.4 MB of 0.8 MB', spoken: 'Downloading a first look, 50%' });
+  assert.equal(at('coarse', 0.8 * mb, 0.8 * mb, true).text, 'Preparing a first look…');
+  // Behind it, the full scene is labelled as full detail with its own byte counts.
+  assert.deepEqual(at('detail', 0), { text: 'Loading full detail…', spoken: 'Loading full detail' });
+  assert.deepEqual(at('detail', 1.5 * mb, 5 * mb), { text: 'Loading full detail… 1.5 MB of 5.0 MB', spoken: 'Loading full detail, 25%' });
+  assert.equal(at('detail', 4.99 * mb, 5 * mb).spoken, 'Loading full detail, 75%'); // quarters round down, never ahead
+  assert.deepEqual(at('detail', 2 * mb), { text: 'Loading full detail… 2.0 MB', spoken: 'Loading full detail' });
+  assert.deepEqual(at('detail', 5 * mb, 5 * mb, true), { text: 'Preparing full detail…', spoken: 'Preparing full detail' });
+});
+
+test('the coarse LOD has no fallback of its own: any failure leaves the full scene to load (S12)', () => {
+  // SplatViewer passes no fallbackUrl for the LOD, so an undecodable LOD is a decode error, not a PLY fallback...
+  assert.equal(scene.sceneOutcome({ failure: null, decodeError: new Error('bad'), url: '/s/t/scene?lod=0', fallbackUrl: undefined }), 'decode-error');
+  // ...and a broken LOD download is a download error; the viewer answers both by loading the full scene.
+  assert.equal(scene.sceneOutcome({ failure: new Error('reset'), decodeError: null, url: '/s/t/scene?lod=0', fallbackUrl: undefined }), 'download-error');
+});

@@ -208,16 +208,73 @@ def encode(gaussians, version=3, compresslevel=6):
     }
 
 
+def write_atomically(path, data):
+    path = Path(path)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_bytes(data)
+    os.replace(partial, path)
+
+
 def convert(ply_path, spz_path, version=3):
     """Writes spz_path atomically and returns stats. Raises on any problem (caller falls back to PLY)."""
     started = time.monotonic()
     data, stats = encode(read_gaussians(ply_path), version)
-    spz_path = Path(spz_path)
-    partial = spz_path.with_name(spz_path.name + ".partial")
-    partial.write_bytes(data)
-    os.replace(partial, spz_path)
+    write_atomically(spz_path, data)
     return {**stats, "ply_bytes": os.path.getsize(ply_path), "spz_bytes": len(data),
             "seconds": round(time.monotonic() - started, 3)}
+
+
+# ---- S12 (ADR-0007, spec §7.13): the coarse level of detail shown while the full scene downloads ----
+LOD_POINTS = 50_000  # the API's MAX_LOD_POINTS
+LOD_MAX_GROWTH = 1.5
+
+
+def select_lod(gaussians, max_points=LOD_POINTS):
+    """The `max_points` splats that matter most, at SH degree 0. Returns (gaussians, growth).
+
+    Splats are ranked by opacity × volume, sigmoid(opacity) · exp(Σ log scale), computed in log space: that
+    keeps the large, solid splats that carry a scene's shape and drops the many small or faint ones that add
+    detail. Non-finite scores rank last. The kept splats stay in file order; all are kept when there are no
+    more than `max_points`.
+
+    Thinning leaves gaps, so the kept splats are enlarged by one factor, growth = sqrt(Σ_all c / Σ_kept c), where
+    c = sigmoid(opacity) × the product of a splat's two largest scales approximates the screen area it covers:
+    growth² restores the total. That overestimates what is needed (the dropped splats mostly overlap kept ones),
+    so growth is capped at LOD_MAX_GROWTH, which fills gaps without turning the scene into a few bloated
+    blobs. It is 1 when nothing is dropped."""
+    import numpy as np
+    count = gaussians["positions"].shape[0]
+    if count <= max_points:
+        return {**gaussians, "sh": gaussians["sh"][:, :0]}, 1.0
+    log_scales = gaussians["scales"].astype(np.float64)
+    with np.errstate(invalid="ignore"):  # NaN and opposite infinities score -inf just below
+        log_opacity = -np.logaddexp(0.0, -gaussians["alphas"].astype(np.float64))  # log sigmoid, stable
+        score = log_opacity + log_scales.sum(axis=1)
+        two_largest = np.sort(log_scales, axis=1)[:, 1:].sum(axis=1)
+        cover = np.exp(np.clip(log_opacity + two_largest, -80.0, 80.0))
+    finite = np.isfinite(score)
+    score = np.where(finite, score, -np.inf)
+    cover = np.where(finite, cover, 0.0)
+    # argpartition leaves the max_points highest scores at the end, unordered; sorting restores file order.
+    keep = np.sort(np.argpartition(score, count - max_points)[count - max_points:])
+    kept = float(cover[keep].sum())
+    growth = min(max(math.sqrt(float(cover.sum()) / kept), 1.0), LOD_MAX_GROWTH) if kept > 0 else 1.0
+    lod = {key: gaussians[key][keep] for key in ("positions", "colors", "alphas", "rotations")}
+    lod["scales"] = gaussians["scales"][keep] + np.float32(math.log(growth))
+    lod["sh"] = gaussians["sh"][keep, :0]
+    return lod, growth
+
+
+def convert_lod(ply_path, lod_path, max_points=LOD_POINTS, version=3):
+    """Writes the coarse LOD of a PLY (see select_lod) to lod_path atomically and returns stats. Raises on any
+    problem (the caller then delivers without one)."""
+    started = time.monotonic()
+    gaussians = read_gaussians(ply_path)
+    lod, growth = select_lod(gaussians, max_points)
+    data, stats = encode(lod, version)
+    write_atomically(lod_path, data)
+    return {**stats, "source_points": int(gaussians["positions"].shape[0]), "growth": round(growth, 4),
+            "lod_bytes": len(data), "seconds": round(time.monotonic() - started, 3)}
 
 
 if __name__ == "__main__":

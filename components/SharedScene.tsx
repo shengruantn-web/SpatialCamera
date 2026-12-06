@@ -8,7 +8,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Download, LoaderCircle, Scan } from "lucide-react";
 import SplatViewer, { type SceneSource } from "./SplatViewer";
 
-type Info = { name: string; format: "spz" | "ply"; scene_bytes: number | null; download: boolean; download_bytes: number | null };
+type Info = { name: string; format: "spz" | "ply"; scene_bytes: number | null; lod_bytes: number | null /* S12 */; download: boolean; download_bytes: number | null };
 const formatBytes = (n: number) => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 
 export default function SharedScene({ token, embed }: { token: string; embed: boolean }) {
@@ -36,6 +36,8 @@ export default function SharedScene({ token, embed }: { token: string; embed: bo
     url: `${base}/scene`, name: info.name, caption: "Shared scene · view only",
     // The full PLY is the decode fallback only when the owner allowed downloading it.
     fallbackUrl: info.format === "spz" && info.download ? `${base}/download` : undefined,
+    // S12: the coarse LOD first, when the scene has one.
+    lodUrl: info.lod_bytes != null ? `${base}/scene?lod=0` : undefined,
   }, [base, info]);
 
   const status = error

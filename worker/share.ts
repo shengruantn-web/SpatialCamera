@@ -7,7 +7,7 @@
  * its capture is `ready`, and that is checked on every request, scene bytes included, so revoking a link
  * (or deleting or resubmitting the capture) takes effect on the next request.
  */
-import { legacyResultKey, publishedSpzKey, type ApiEnv } from "./api";
+import { legacyResultKey, publishedLodKey, publishedSpzKey, type ApiEnv } from "./api";
 
 /** A Workers Rate Limiting binding (`ratelimits` in the Wrangler config). */
 export interface RateLimiter {
@@ -188,8 +188,9 @@ async function rateLimitRetryAfter(env: ShareEnv, client: string, limit: number)
 // Public routes (worker/index.ts sends every /s/* request here; no gateway identity is read):
 //   GET /s/:token            share page (vinext app route app/s/[token]); counts a view
 //   GET /s/:token/embed      chrome-free page for <iframe>; counts a view; embeddable by any site
-//   GET /s/:token/info       {name, format, scene_bytes, download, download_bytes} for those pages
+//   GET /s/:token/info       {name, format, scene_bytes, lod_bytes, download, download_bytes} for those pages
 //   GET /s/:token/scene      the SPZ, or the PLY when the capture has no SPZ
+//   GET /s/:token/scene?lod=0  S12: the coarse LOD shown before the scene; 404 when the capture has none
 //   GET /s/:token/download   the PLY as an attachment, only when the owner allowed downloads
 // Anything else under /s/ is 404. A revoked, unknown or malformed token, or a capture that is not
 // `ready`, gets the same 404 on every route, so a response never tells those cases apart.
@@ -198,9 +199,10 @@ async function rateLimitRetryAfter(env: ShareEnv, client: string, limit: number)
 type SharedCapture = {
   share_id: string; allow_download: number; name: string; status: string; capture_id: string;
   result_key: string | null; result_bytes: number | null; spz_key: string | null; spz_bytes: number | null;
+  lod_key: string | null; lod_bytes: number | null; // S12
 };
 /** Only the columns serving needs: never the owner, photos, lease, error or other ids. */
-const SHARED_SELECT = `SELECT s.id AS share_id,s.allow_download,c.id AS capture_id,c.name,c.status,c.result_key,c.result_bytes,c.spz_key,c.spz_bytes
+const SHARED_SELECT = `SELECT s.id AS share_id,s.allow_download,c.id AS capture_id,c.name,c.status,c.result_key,c.result_bytes,c.spz_key,c.spz_bytes,c.lod_key,c.lod_bytes
   FROM shares s JOIN captures c ON c.id=s.capture_id WHERE s.token_hash=? AND s.revoked_at IS NULL AND c.status='ready'`;
 
 /** Every public response: no token in Referer headers sent onward, not indexed, no sniffing. */
@@ -342,14 +344,21 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
   if (!shared) return notFound(false);
   const spzKey = publishedSpzKey({ status: shared.status, result_key: shared.result_key, spz_key: shared.spz_key, spz_bytes: shared.spz_bytes });
   const plyKey = shared.result_key ?? legacyResultKey(shared.capture_id);
+  const lodKey = publishedLodKey(shared); // S12
   const download = Boolean(shared.allow_download);
   if (route === "info") {
     return json({
       name: shared.name, format: spzKey ? "spz" : "ply", scene_bytes: spzKey ? shared.spz_bytes : shared.result_bytes,
-      download, download_bytes: download ? shared.result_bytes : null,
+      lod_bytes: lodKey ? shared.lod_bytes : null, download, download_bytes: download ? shared.result_bytes : null,
     }, 200, { ...BASE_HEADERS, "Content-Security-Policy": DATA_CSP });
   }
   if (route === "scene") {
+    // S12: `?lod=0` is the coarse LOD, under the same token check and caching as the scene itself.
+    const level = new URL(request.url).searchParams.get("lod");
+    if (level !== null) {
+      if (level !== "0" || !lodKey) return notFound(false);
+      return objectResponse(env, request, lodKey, "application/x-spz", { "Cache-Control": "private, no-cache", "X-Splat-Format": "spz" }, true);
+    }
     // The PLY is served here only when the capture has no SPZ: it is then the only scene there is.
     return objectResponse(env, request, spzKey ?? plyKey, spzKey ? "application/x-spz" : "application/octet-stream", {
       "Cache-Control": "private, no-cache", "X-Splat-Format": spzKey ? "spz" : "ply",

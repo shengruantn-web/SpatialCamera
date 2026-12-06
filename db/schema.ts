@@ -55,6 +55,11 @@ export const captures = sqliteTable("captures", {
   // attempt publishes or fails (both clear it; attempt GC then deletes the object). Never shared.
   previewKey: text("preview_key"),
   previewBytes: integer("preview_bytes"),
+  // S12 (ADR-0007): the attempt's coarse LOD (`{id}/attempts/{leaseHash}/lod.{nonce}.spz`, ≤ 50,000 splats),
+  // recorded by the LOD PUT while exporting and published with the PLY like the SPZ; served only once
+  // `ready`, so the viewer can show it before the full scene arrives. NULL when the attempt sent none.
+  lodKey: text("lod_key"),
+  lodBytes: integer("lod_bytes"),
 }, (t) => [
   index("captures_owner_created_idx").on(t.owner, t.createdAt),
   index("captures_status_created_idx").on(t.status, t.createdAt),

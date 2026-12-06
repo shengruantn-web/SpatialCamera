@@ -50,6 +50,13 @@
       "when": 1796375893340,
       "tag": "0006_preview_tier",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796573396876,
+      "tag": "0007_lod_tier",
+      "breakpoints": true
     }
   ]
 }
