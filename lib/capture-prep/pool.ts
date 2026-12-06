@@ -172,7 +172,7 @@ export function prepSupported(): boolean {
  * downloads the 1.5 MB decoder, so a minute only fires on a hang or a device that is thrashing.
  */
 export const HEIC_TIMEOUT_MS = 60_000;
-/** Watchdog for one blur/duplicate check (a 512 px decode + two passes; ~50 ms typical). */
+/** Watchdog for one photo's checks (a 512 px decode, two metric passes and overlap features; well under a second). */
 export const ANALYSIS_TIMEOUT_MS = 30_000;
 
 const cores = () => (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;

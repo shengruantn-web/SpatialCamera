@@ -1,8 +1,10 @@
 "use client";
 /**
  * Client-side capture preparation (PRD R1.3, R1.6): HEIC → JPEG conversion before files are
- * accepted, and warn-only blur / near-duplicate / count checks on the selection. All decoding and
- * measuring runs in Web Workers (lib/capture-prep/pool.ts) so a 200-photo selection stays responsive.
+ * accepted, and warn-only blur / near-duplicate / count / overlap-gap checks on the selection. All
+ * decoding and measuring runs in Web Workers (lib/capture-prep/pool.ts) so a 200-photo selection
+ * stays responsive; comparing neighbouring photos for gaps (~5 ms a pair) runs on the main thread
+ * in short timer slices once every photo is measured.
  *
  * Lifecycle rules (review H1/H2/M3/M6):
  *  - One add at a time. `beginAdd()` hands out a ticket whose signal Studio checks after every
@@ -19,12 +21,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { anySignal } from "../lib/capture-prep/any-signal";
 import { classifyByNameAndType, convertedNames, heicOverLimit, jpegName, sniffHeic } from "../lib/capture-prep/heic";
 import { buildPrepReport, type PrepReport } from "../lib/capture-prep/metrics";
+import { gapPairs, overlapSupport, planGapCheck, type PhotoFeatures } from "../lib/capture-prep/overlap";
 import { analysisPool, heicPool, prepSupported } from "../lib/capture-prep/pool";
 import type { ConversionStage } from "../lib/capture-prep/protocol";
 
 export type ConversionStatus = "queued" | ConversionStage | "done" | "failed" | "cancelled";
 export type ConversionRecord = { key: number; name: string; status: ConversionStatus; message?: string; bytes?: number; quality?: number; scale?: number };
-type Measurement = { blur: number | null; hash: string | null; failed?: boolean };
+type Measurement = { blur: number | null; hash: string | null; failed?: boolean; features?: PhotoFeatures | null; takenAt?: number | null };
+/** Overlap support of neighbouring photos: earlier photo → later photo → support. Valid for as long as both are selected. */
+type Supports = ReadonlyMap<File, ReadonlyMap<File, number>>;
+
+/**
+ * The overlap-gap check (PRD R1.6). "pending" while photos are still being measured or
+ * neighbours compared; "too-few" under two comparable photos; "skipped" when capture times give
+ * no shooting order. Gaps are neighbouring photos in capture order that probably do not overlap.
+ */
+export type GapCheck =
+  | { status: "unavailable" }
+  | { status: "pending" }
+  | { status: "too-few" }
+  | { status: "skipped" }
+  | { status: "done"; gaps: { before: File; after: File }[] };
 
 /** One add (pick or drop). Studio must call `end()` in a finally block. */
 export type AddTicket = { signal: AbortSignal; end(): void };
@@ -49,9 +66,16 @@ export type CapturePrep = {
   /** False where Workers/OffscreenCanvas are missing: checks are skipped, HEIC cannot be converted. */
   supported: boolean;
   checked: number;
+  /** True while photos are being measured (blur, duplicates); the gap check reports its own "pending". */
   checking: boolean;
   report: PrepReport;
+  gapCheck: GapCheck;
 };
+
+/** Main-thread budget per slice of the gap comparison, so input and paint stay smooth. */
+const GAP_SLICE_MS = 8;
+/** Missing comparisons done during render (e.g. the one new neighbour pair after a photo is removed), so the result never flickers back to "checking". */
+const GAP_INLINE_PAIRS = 3;
 
 const UNSUPPORTED_HEIC = "This browser cannot convert HEIC photos. Update it, or export the photos as JPEG and add them again.";
 const OVER_LIMIT = "Not converted: the capture would go over the 200-photo limit.";
@@ -88,6 +112,9 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
   const buffer = useRef(new Map<File, Measurement>());
   const flushTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const live = useRef(files);
+  /** Published neighbour comparisons; `scored` holds those computed since the last publish (kept across interrupted runs). */
+  const [supports, setSupports] = useState<Supports>(() => new Map());
+  const scored = useRef(new Map<File, Map<File, number>>());
 
   // Selection emptied outside an add (e.g. after a successful upload): old conversion results go.
   // Adjusting state during render is React's recommended pattern for resetting on a prop change.
@@ -190,6 +217,8 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
     inFlight.current.clear();
     setConversions([]);
     setMeasurements(new Map());
+    scored.current.clear();
+    setSupports(new Map());
   }, []);
 
   const dismissConversions = useCallback(() => setConversions([]), []);
@@ -228,11 +257,11 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
       };
       analysisPool().run(file, { signal: controller.signal })
         .then(result => settle(
-          result.type === "done" ? { blur: result.blur, hash: result.hash }
+          result.type === "done" ? { blur: result.blur, hash: result.hash, features: result.features, takenAt: result.takenAt }
           : result.reason === "cancelled" ? null
-          : { blur: null, hash: null, failed: true }))
+          : { blur: null, hash: null, failed: true, features: null, takenAt: null }))
         // run() never rejects; this keeps a bug from leaving "Checking 0 of N" on screen forever (H3).
-        .catch(() => settle({ blur: null, hash: null, failed: true }));
+        .catch(() => settle({ blur: null, hash: null, failed: true, features: null, takenAt: null }));
     }
   }, [files, measurements, supported]);
 
@@ -253,5 +282,73 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
 
   const checked = useMemo(() => files.filter(item => measurements.has(item.file)).length, [files, measurements]);
   const report = useMemo(() => buildPrepReport(files.map(item => measurements.get(item.file) ?? { blur: null, hash: null })), [files, measurements]);
-  return { beginAdd, convertHeic, converting: adds > 0, cancelConversions, reset, conversions, dismissConversions, supported, checked, checking: supported && checked < files.length, report };
+
+  // Gap check, once every photo is measured. It compares the photos the other checks keep:
+  // unreadable photos, extra near-duplicate copies and blurry photos are left out.
+  const gapPlan = useMemo(() => {
+    if (!supported || checked < files.length) return null;
+    const redundant = new Set(report.redundant);
+    const photos = files.flatMap((item, i) => {
+      const m = measurements.get(item.file);
+      return m && !m.failed && m.features && !redundant.has(i) ? [{ file: item.file, features: m.features, takenAt: m.takenAt ?? null }] : [];
+    });
+    const plan = planGapCheck(photos.map(p => ({ takenAt: p.takenAt, lastModified: p.file.lastModified })));
+    const neighbours = plan.status === "ready" ? plan.order.slice(1).map((later, k) => [photos[plan.order[k]], photos[later]] as const) : [];
+    return { photos, plan, neighbours };
+  }, [supported, checked, files, measurements, report]);
+
+  const gapCheck = useMemo((): GapCheck => {
+    if (!supported) return { status: "unavailable" };
+    if (!gapPlan) return { status: "pending" };
+    const { photos, plan, neighbours } = gapPlan;
+    if (plan.status !== "ready") return { status: plan.status };
+    const known = neighbours.map(([a, b]) => supports.get(a.file)?.get(b.file));
+    if (known.filter(v => v === undefined).length > GAP_INLINE_PAIRS) return { status: "pending" };
+    const values = known.map((v, k) => v ?? overlapSupport(neighbours[k][0].features, neighbours[k][1].features));
+    return { status: "done", gaps: gapPairs(plan, values).map(([i, j]) => ({ before: photos[i].file, after: photos[j].file })) };
+  }, [supported, gapPlan, supports]);
+
+  // Compare the neighbours not yet published, in timer slices; publish once at the end.
+  useEffect(() => {
+    if (!gapPlan) return;
+    const todo = gapPlan.neighbours.filter(([a, b]) => supports.get(a.file)?.get(b.file) === undefined);
+    if (!todo.length) return;
+    const work = scored.current;
+    let next = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slice = () => {
+      const until = performance.now() + GAP_SLICE_MS;
+      while (next < todo.length && performance.now() < until) {
+        const [a, b] = todo[next++];
+        let row = work.get(a.file);
+        if (!row) work.set(a.file, row = new Map());
+        if (!row.has(b.file)) row.set(b.file, overlapSupport(a.features, b.features));
+      }
+      if (next < todo.length) { timer = setTimeout(slice, 0); return; }
+      timer = undefined;
+      const fresh = new Map(work);
+      work.clear();
+      // Keep comparisons of photos still selected (an excluded photo may come back, e.g. when its duplicate is removed).
+      const keep = new Set(live.current.map(item => item.file));
+      setSupports(previous => {
+        const merged = new Map<File, Map<File, number>>();
+        for (const source of [previous, fresh]) for (const [a, row] of source) {
+          if (!keep.has(a)) continue;
+          for (const [b, value] of row) if (keep.has(b)) {
+            let out = merged.get(a);
+            if (!out) merged.set(a, out = new Map());
+            out.set(b, value);
+          }
+        }
+        return merged;
+      });
+    };
+    timer = setTimeout(slice, 0);
+    return () => clearTimeout(timer);
+  }, [gapPlan, supports]);
+
+  return {
+    beginAdd, convertHeic, converting: adds > 0, cancelConversions, reset, conversions, dismissConversions, supported, checked,
+    checking: supported && checked < files.length, report, gapCheck,
+  };
 }
