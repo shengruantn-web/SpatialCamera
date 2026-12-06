@@ -17,6 +17,7 @@ type Job = {
   source_kind: "photos" | "video"; video_key: string | null; video_upload_id: string | null; video_bytes: number | null;
   video_mime: string | null; video_uploaded: number; keep_video: number;
   preview_key: string | null; preview_bytes: number | null; // S11 (ADR-0008)
+  checkpoint_key: string | null; // S13 (spec §7.13)
 };
 type ImageRow = { id: string; name: string; bytes: number; mime: string; uploaded: number; object_key: string | null };
 // S11 (ADR-0008): `previewing` comes first, and only for a worker that asked for it at claim.
@@ -455,6 +456,20 @@ const SPZ: SplatFormat = {
     return parsed ? exactInflation(parsed.rawBytes) : null;
   },
 };
+/**
+ * S13 (PRD R3.6, spec §7.13): an alignment checkpoint, a gzip tar the worker packs after a fresh alignment
+ * and unpacks (and validates member by member) before reusing it. Opaque here: the API checks only the
+ * size and the gzip header, and serves the bytes back to a later attempt of the same capture.
+ */
+export const MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024;
+const CHECKPOINT: SplatFormat = {
+  label: "checkpoint", max: MAX_CHECKPOINT_BYTES, contentType: "application/gzip",
+  invalid: "Expected a gzip-compressed tar alignment checkpoint.",
+  inspect: prefix => isGzip(prefix) ? HEADER_ONLY : null,
+};
+const CHECKPOINT_BACKENDS = ["brush", "nerfstudio"];
+const CHECKPOINT_VERSION = /^[A-Za-z0-9._@+-]{1,64}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 class InvalidSplat extends Error {}
 async function storeSplat(request: Request, bucket: R2Bucket, key: string, format: SplatFormat = PLY, deadline = Infinity) {
   const late = () => { if (Date.now() > deadline) throw new Error("The upload outlived the request deadline."); }; // S7 (§7.10)
@@ -672,14 +687,19 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         const asked = await request.json().catch(() => null) as { preview?: unknown } | null;
         const stage = asked && typeof asked === "object" && asked.preview === true ? "previewing" : "aligning";
         // `stage` is one of the two literals above, so naming its column is safe.
-        const job = await env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=? WHERE id=(SELECT id FROM captures WHERE status='queued' ORDER BY created_at LIMIT 1) AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime`)
-          .bind(lease, now, now).first<{ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }>();
+        // S13: the claim keeps the capture's alignment checkpoint (it is not an attempt's) and offers it.
+        const job = await env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=? WHERE id=(SELECT id FROM captures WHERE status='queued' ORDER BY created_at LIMIT 1) AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime,checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs`)
+          .bind(lease, now, now).first<{ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }
+            & { checkpoint_key: string | null; checkpoint_bytes: number | null; checkpoint_backend: string | null; checkpoint_version: string | null; checkpoint_inputs: string | null }>();
         if (!job) return json({ job: null });
-        const { video_bytes: bytes, video_mime: mime, ...claimed } = job;
+        const { video_bytes: bytes, video_mime: mime, checkpoint_key: checkpointKey, checkpoint_bytes: checkpointBytes, checkpoint_backend: backend,
+          checkpoint_version: version, checkpoint_inputs: inputs, ...claimed } = job;
+        // S13 (spec §7.13): what the worker needs to decide whether to download it; never the R2 key.
+        const checkpoint = checkpointKey ? { backend, version, inputs, bytes: checkpointBytes } : null;
         // S10: a video job has no images; the worker downloads `worker/{id}/video` and extracts frames.
-        if (job.source_kind === "video") return json({ job: { ...claimed, lease, images: [], video: { bytes, mime } } });
+        if (job.source_kind === "video") return json({ job: { ...claimed, lease, images: [], video: { bytes, mime }, checkpoint } });
         const images = await env.DB.prepare("SELECT id,name,mime FROM images WHERE capture_id=? AND uploaded=1 ORDER BY id").bind(job.id).all();
-        return json({ job: { ...claimed, lease, images: images.results } });
+        return json({ job: { ...claimed, lease, images: images.results, checkpoint } });
       }
       const job = await env.DB.prepare("SELECT * FROM captures WHERE id=?").bind(path[2] ?? "").first<Job>();
       const lease = request.headers.get("x-job-lease") ?? "";
@@ -714,6 +734,42 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       if (path[3] === "video" && path.length === 4 && request.method === "GET") {
         if (job.source_kind !== "video" || !job.video_uploaded || !job.video_key) fail("Video not found.", 404);
         return objectResponse(env, job.video_key, job.video_mime ?? "video/mp4");
+      }
+      // S13 (PRD R3.6, spec §7.13): the capture's alignment checkpoint, to the attempt holding the lease.
+      if (path[3] === "checkpoint" && path.length === 4 && request.method === "GET") {
+        if (!job.checkpoint_key) fail("No checkpoint for this capture.", 404);
+        return objectResponse(env, job.checkpoint_key, "application/gzip");
+      }
+      // S13: recorded only after this attempt's own alignment (`training` or `exporting`) and only while its
+      // lease is live. A fresh key per PUT and one conditional UPDATE (as the preview and SPZ do): the newest
+      // recorded checkpoint wins and the one it replaced is deleted. It lives beside, not under, attempts/,
+      // so claims, failures and attempt GC keep it; the capture's deletion removes it with everything else.
+      if (path[3] === "checkpoint" && path.length === 4 && request.method === "PUT") {
+        const backend = request.headers.get("x-checkpoint-backend") ?? "";
+        const version = request.headers.get("x-checkpoint-version") ?? "";
+        const inputs = request.headers.get("x-checkpoint-inputs") ?? "";
+        if (!["training", "exporting"].includes(job.status)) { await request.body?.cancel().catch(() => {}); fail("Alignment has not finished for this attempt.", 409); }
+        if (!CHECKPOINT_BACKENDS.includes(backend) || !CHECKPOINT_VERSION.test(version) || !SHA256_HEX.test(inputs)) {
+          await request.body?.cancel().catch(() => {});
+          fail("Describe the checkpoint with X-Checkpoint-Backend, X-Checkpoint-Version and X-Checkpoint-Inputs.");
+        }
+        const checkpointKey = `${job.id}/checkpoints/alignment.${crypto.randomUUID()}.tar.gz`;
+        const bytes = await storeSplat(request, env.BUCKET, checkpointKey, CHECKPOINT, deadline);
+        const done = Date.now();
+        const [previous, recorded] = await committing(env.BUCKET, checkpointKey, () => env.DB.batch([
+          env.DB.prepare("SELECT checkpoint_key FROM captures WHERE id=?").bind(job.id),
+          env.DB.prepare("UPDATE captures SET checkpoint_key=?,checkpoint_bytes=?,checkpoint_backend=?,checkpoint_version=?,checkpoint_inputs=? WHERE id=? AND lease=? AND status IN ('training','exporting') AND updated_at>=?")
+            .bind(checkpointKey, bytes, backend, version, inputs, job.id, lease, done - LEASE_TTL_MS),
+        ]));
+        if (!recorded.meta.changes) {
+          // Never referenced, so ours alone to delete; the capture keeps whichever checkpoint it had.
+          await env.BUCKET.delete(checkpointKey).catch(error => console.error("Could not delete unrecorded checkpoint", checkpointKey, error));
+          await expireCapture(env.DB, job.id, done);
+          fail("Job lease expired or invalid.", 409);
+        }
+        const replaced = (previous.results[0] as { checkpoint_key: string | null } | undefined)?.checkpoint_key;
+        if (replaced && replaced !== checkpointKey) await env.BUCKET.delete(replaced).catch(error => console.error("Could not delete replaced checkpoint", replaced, error));
+        return json({ ok: true });
       }
       if (path[3] === "status" && request.method === "PATCH") {
         const input = await readJson(request);

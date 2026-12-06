@@ -3,6 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
+import { gzipSync } from 'node:zlib';
 import { applyMigrations } from '../db/migrate.mjs';
 
 let mf, db, bucket;
@@ -231,6 +232,7 @@ test('a video job: claim hands the worker the video, publish deletes it, inputs 
   assert.deepEqual(job.images, []);
   assert.deepEqual(job.video, { bytes: file.length, mime: 'video/quicktime' });
   assert.equal(job.image_count, 0);
+  assert.equal(job.checkpoint, null, 'S13: no alignment checkpoint yet');
   // After submit nothing about the video can change.
   assert.equal((await request(`captures/${id}/video/upload`, 'POST')).status, 409);
   assert.equal((await putPart(id, 'any', 1, tiny)).status, 409);
@@ -261,14 +263,22 @@ test('a video job: claim hands the worker the video, publish deletes it, inputs 
 test('a failed video job keeps its video for the retry', async () => {
   const { id, file } = await uploadedVideo(PART + 2 * MiB, {}, 3);
   const job = await claimed(id);
+  // S13: the attempt aligned and recorded a checkpoint before it failed.
+  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'training' }, job.lease)).status, 200);
+  const checkpoint = gzipSync(Buffer.from('frames checkpoint'.padEnd(300, '.')));
+  assert.equal((await request(`worker/${id}/checkpoint`, 'PUT', checkpoint, { authorization: `Bearer ${token}`, 'x-job-lease': job.lease,
+    'x-checkpoint-backend': 'brush', 'x-checkpoint-version': 'mac-colmap-1@1600', 'x-checkpoint-inputs': '0f'.repeat(32) })).status, 200);
   assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'failed', error: 'test failure' }, job.lease)).status, 200);
   assert.equal((await listKeys(`${id}/video/`)).length, 1);
   const retry = await claimed(id);
   assert.notEqual(retry.lease, job.lease);
+  assert.deepEqual(retry.checkpoint, { backend: 'brush', version: 'mac-colmap-1@1600', inputs: '0f'.repeat(32), bytes: checkpoint.length });
   assert.deepEqual(Buffer.from(await (await worker(`${id}/video`, 'GET', undefined, retry.lease)).arrayBuffer()), file);
   await publish(retry);
   assert.deepEqual(await listKeys(`${id}/video/`), []);
+  assert.equal((await listKeys(`${id}/checkpoints/`)).length, 1, 'S13: the video collection keeps the checkpoint');
   assert.equal((await request(`captures/${id}`, 'DELETE')).status, 200);
+  assert.deepEqual(await listKeys(`${id}/`), []);
 });
 
 test('keep video: the owner keeps the original after publishing, and share links never expose it', async () => {

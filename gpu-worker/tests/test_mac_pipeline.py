@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import math
 from pathlib import Path
 import random
@@ -490,6 +491,7 @@ class AlignOrchestrationTest(unittest.TestCase):
         calls, summary = self.run_align(64, [64])
         self.assertEqual(calls, [("extract", 6), ("exhaustive",), ("map", 6), ("undistort", "sparse/0")])
         self.assertIn('"matcher": "exhaustive"', summary)
+        self.assertIn('"model": "sparse/0"', summary)  # S13: the model the worker checkpoints
 
     def test_large_sets_match_sequentially_when_coverage_is_good(self):
         calls, summary = self.run_align(150, [140])
@@ -502,6 +504,7 @@ class AlignOrchestrationTest(unittest.TestCase):
                                  ("exhaustive",), ("map", 6), ("undistort", "sparse-exhaustive/0")])
         self.assertIn('"matcher": "exhaustive"', summary)
         self.assertIn('"registered": 149', summary)
+        self.assertIn('"model": "sparse-exhaustive/0"', summary)
 
     def test_exhaustive_retry_that_aligns_fewer_photos_keeps_the_sequential_model(self):
         calls, summary = self.run_align(150, [120, 100])
@@ -527,6 +530,74 @@ class AlignOrchestrationTest(unittest.TestCase):
     def test_no_readable_photos_fail_clearly(self):
         with self.assertRaisesRegex(RuntimeError, "None of the uploaded files is a readable photo"):
             self.run_align(0, [])
+
+
+class CheckpointModel:
+    def __init__(self, names, points=1000):
+        self.images = {index + 1: types.SimpleNamespace(name=name) for index, name in enumerate(names)}
+        self.points = points
+
+    def num_reg_images(self):
+        return len(self.images)
+
+    def num_points3D(self):
+        return self.points
+
+
+class ReuseTest(unittest.TestCase):
+    """S13: --reuse rebuilds Brush's inputs from a restored checkpoint without running COLMAP."""
+
+    def run_reuse(self, count, model):
+        calls = []
+        module = types.ModuleType("pycolmap")
+        module.UndistortCameraOptions = types.SimpleNamespace
+        module.Reconstruction = lambda path: calls.append(("load", Path(path).name)) or model
+        for name in ("extract_features", "match_exhaustive", "match_sequential", "incremental_mapping"):
+            setattr(module, name, lambda *args, _name=name, **kwargs: calls.append((_name,)))
+        module.undistort_images = lambda output, sparse, images, undistort_options: calls.append(
+            ("undistort", Path(sparse).parent.name + "/" + Path(sparse).name, undistort_options.max_image_size))
+
+        def normalise(source, destination):
+            destination.mkdir(parents=True)
+            for index in range(count):
+                (destination / f"frame_{index:05d}.jpg").write_bytes(b"jpeg")
+            return 2, 0
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(sys.modules, {"pycolmap": module}), \
+                mock.patch.object(pipeline, "normalise_photos", normalise), \
+                contextlib.redirect_stdout(io.StringIO()):
+            checkpoint = Path(directory, "checkpoint")
+            (checkpoint / "model").mkdir(parents=True)
+            (checkpoint / "alignment.json").write_text(
+                '{"matcher": "exhaustive", "gravity": {"method": "camera-up", "tilt_degrees": 3.0}}')
+            pipeline.reuse(Path(directory, "photos"), Path(directory, "out"), checkpoint, 1600)
+            summary = json.loads(Path(directory, "out/alignment.json").read_text())
+        return calls, summary
+
+    def test_undistorts_from_the_checkpoint_model_without_running_colmap(self):
+        calls, summary = self.run_reuse(10, CheckpointModel([f"frame_{index:05d}.jpg" for index in range(9)]))
+        self.assertEqual(calls, [("load", "model"), ("undistort", "checkpoint/model", 1600)])
+        self.assertEqual(summary["registered"], 9)
+        self.assertEqual(summary["total"], 10)
+        self.assertEqual(summary["points"], 1000)
+        self.assertEqual(summary["matcher"], "exhaustive")
+        self.assertEqual(summary["gravity"], {"method": "camera-up", "tilt_degrees": 3.0})
+        self.assertEqual(summary["exif_rotated"], 2)
+        self.assertIs(summary["reused"], True)
+
+    def test_a_model_naming_photos_outside_this_capture_is_refused(self):
+        names = [f"frame_{index:05d}.jpg" for index in range(9)] + ["other.jpg"]
+        with self.assertRaisesRegex(RuntimeError, "1 photos that are not in this capture"):
+            self.run_reuse(10, CheckpointModel(names))
+
+    def test_a_model_below_the_registration_gate_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "aligns only 5/10 photos"):
+            self.run_reuse(10, CheckpointModel([f"frame_{index:05d}.jpg" for index in range(5)]))
+
+    def test_a_model_without_points_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "has no 3D points"):
+            self.run_reuse(10, CheckpointModel([f"frame_{index:05d}.jpg" for index in range(10)], points=0))
 
 
 if __name__ == "__main__":

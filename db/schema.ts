@@ -55,6 +55,15 @@ export const captures = sqliteTable("captures", {
   // attempt publishes or fails (both clear it; attempt GC then deletes the object). Never shared.
   previewKey: text("preview_key"),
   previewBytes: integer("preview_bytes"),
+  // S13 (PRD R3.6, spec §7.13): the newest alignment checkpoint (`{id}/checkpoints/alignment.{nonce}.tar.gz`),
+  // recorded by a worker's checkpoint PUT after a fresh alignment and offered to the next attempt's claim.
+  // Capture-level, so it outlives the attempt that made it (claim, failure and attempt GC keep it); deleted
+  // with the capture. `inputs` is the worker's sha256 of the frozen input set; never shown to owners or shares.
+  checkpointKey: text("checkpoint_key"),
+  checkpointBytes: integer("checkpoint_bytes"),
+  checkpointBackend: text("checkpoint_backend"),
+  checkpointVersion: text("checkpoint_version"),
+  checkpointInputs: text("checkpoint_inputs"),
 }, (t) => [
   index("captures_owner_created_idx").on(t.owner, t.createdAt),
   index("captures_status_created_idx").on(t.status, t.createdAt),

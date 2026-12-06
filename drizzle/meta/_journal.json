@@ -50,6 +50,13 @@
       "when": 1796375893340,
       "tag": "0006_preview_tier",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796574593809,
+      "tag": "0008_stage_checkpoints",
+      "breakpoints": true
     }
   ]
 }
