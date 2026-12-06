@@ -13,13 +13,13 @@ A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the 
 - One phone video (MP4/MOV, up to 1 GB) instead of photos (S10). The GPU worker picks 100–200 sharp, distinct frames from it. See "Video captures" below.
 - Rename and delete captures from the library (S7). Delete asks for confirmation, removes the photos, results and records for good, and is refused while a GPU worker holds the capture. Captures are kept until deleted. A very large capture disappears at once and its files are removed by the 5-minute cron; a hidden tombstone record stays for an hour so that late uploads are still refused, then the cron removes it. The cron also sweeps up files left under a capture that no longer exists (see [spec §7.10](docs/specs/capture-pipeline.md)).
 - A durable job queue with atomic claims, worker leases, real stage reporting, and stale-job recovery.
-- Interactive splat viewing, orbit/pan/zoom, rotation, reset, and fullscreen. Finished captures stream as compressed SPZ (about 7× smaller than the PLY) with real download progress, and the full-precision PLY stays available as a download. One WebGL context is reused across scenes.
+- Interactive splat viewing, orbit/pan/zoom, rotation, reset, and fullscreen. The scene also works from the keyboard: Tab to it, then arrow keys orbit, Shift+arrows pan, + and − zoom, and Home resets the view. Finished captures stream as compressed SPZ (about 7× smaller than the PLY) with real download progress, and the full-precision PLY stays available as a download. One WebGL context is reused across scenes.
 - Status polling backs off from 2 s to 20 s while nothing changes, resets on any change or action, and stops once no capture is processing.
 - Read-only share links and embeds for finished captures (S8). See "Sharing" below.
 - Local PLY/SPZ/SPLAT/KSPLAT viewing without uploading the file.
 - A separately attributed Spark sample scene. The sample is not a reconstruction of uploaded photos.
 
-Reconstruction needs an external CUDA GPU worker. Without one, uploads stay queued. There is no fake progress, generated replacement scene, or automatic paid GPU provisioning.
+Reconstruction needs a separate worker: a CUDA GPU host (Nerfstudio) or an Apple Silicon Mac (pycolmap + Brush), see "GPU worker" below. Without one, uploads stay queued. There is no fake progress, generated replacement scene, or automatic paid GPU provisioning.
 
 ## Capture preparation
 

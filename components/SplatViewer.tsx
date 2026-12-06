@@ -1,9 +1,10 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Expand, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle } from "lucide-react";
 import type { SplatMesh } from "@sparkjsdev/spark";
 import type { WebGLRenderer } from "three";
 import { attemptController, describeFailure, DownloadError, EngineError, openScene, sceneOutcome, type Download } from "../lib/scene";
+import { applyKeyAction, keyAction, KEY_SHORTCUTS, KEYBOARD_HELP } from "../lib/viewer-keys";
 /** `fallbackUrl`: loaded instead when `url` downloads but cannot be decoded (the PLY behind an SPZ). */
 /** `caption` (S8): the line under the name; defaults to "Your captured world". `preview` (S11): a rough draft. */
 export type SceneSource = { url?: string; fallbackUrl?: string; file?: File; name: string; sample?: boolean; caption?: string; preview?: boolean };
@@ -38,7 +39,11 @@ type Modules = [typeof import("three"), typeof import("@sparkjsdev/spark"), type
 function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents, [THREE, { SparkRenderer, SplatMesh }, { OrbitControls }]: Modules, renderer: WebGLRenderer, undo: (() => void)[]) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); renderer.setClearColor(0x000000, 0);
   const canvas = renderer.domElement;
-  canvas.setAttribute("role", "img");
+  // R4.4: a focusable widget with its own keys (lib/viewer-keys.ts); screen readers pass keys through to it.
+  canvas.setAttribute("role", "application");
+  canvas.setAttribute("aria-roledescription", "3D viewer");
+  canvas.setAttribute("aria-keyshortcuts", KEY_SHORTCUTS);
+  canvas.tabIndex = 0;
   host.appendChild(canvas);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 1000);
@@ -77,6 +82,19 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   undo.push(() => observer.disconnect());
   resize();
   let shown: SplatMesh | null = null;
+  let resetView: (() => void) | null = null;
+  const keydown = (event: KeyboardEvent) => {
+    const action = shown && !lost ? keyAction(event) : null;
+    if (!action) return;
+    event.preventDefault(); // arrows and Page keys would otherwise scroll the page
+    if (action.kind === "reset") { resetView?.(); requestRender(); return; }
+    const next = applyKeyAction(action, camera.position, orbit.target, orbit.minDistance, orbit.maxDistance);
+    camera.position.set(next.position.x, next.position.y, next.position.z);
+    orbit.target.set(next.target.x, next.target.y, next.target.z);
+    orbit.update(); requestRender();
+  };
+  canvas.addEventListener("keydown", keydown);
+  undo.push(() => canvas.removeEventListener("keydown", keydown));
   /** Replaces the displayed mesh, disposing the previous one (its GPU textures and worker buffers). */
   function show(mesh: SplatMesh | null) {
     if (shown) { scene.remove(shown); shown.dispose(); }
@@ -86,11 +104,14 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored }: EngineEvents,
   }
   return {
     THREE, SplatMesh, renderer, scene, camera, orbit, requestRender, show,
+    /** What Home does: the loaded scene's framing. */
+    setReset(reset: (() => void) | null) { resetView = reset; },
     dispose() {
       if (disposed) return;
       show(null); disposed = true;
       // Our own forceContextLoss below must not read as a lost context.
       canvas.removeEventListener("webglcontextlost", contextLost); canvas.removeEventListener("webglcontextrestored", contextRestored);
+      canvas.removeEventListener("keydown", keydown); resetView = null;
       observer.disconnect(); cancelAnimationFrame(frameId); orbit.removeEventListener("change", requestRender); orbit.dispose();
       // Release the context now rather than at garbage collection (the viewer unmounts on tab changes).
       spark.dispose(); renderer.dispose(); renderer.forceContextLoss(); canvas.remove();
@@ -118,14 +139,28 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   // Bumped to rebuild the engine and reload the scene: after a WebGL context restore, or on "Reload scene".
   const [generation, setGeneration] = useState(0);
   const [lost, setLost] = useState(false);
+  // The keyboard hint replaces the pointer hint while the canvas has keyboard (not mouse) focus.
+  const [keyboardFocus, setKeyboardFocus] = useState(false);
+  const helpId = useId();
+  // A rebuild removes the old canvas; if it had focus, the new one takes it so a keyboard user is not dropped to <body>.
+  const refocus = useRef(false);
   const reload = () => { setLost(false); setGeneration(g => g + 1); };
   useEffect(() => {
-    const created = createEngine(container.current!, {
+    const host = container.current!;
+    const created = createEngine(host, {
       onLost: () => setLost(true),
       onRestored: () => { setLost(false); setGeneration(g => g + 1); },
     });
     engine.current = created;
+    created.then(instance => {
+      if (!refocus.current || engine.current !== created) return;
+      refocus.current = false;
+      instance.renderer.domElement.focus({ preventScroll: true });
+    }, () => { refocus.current = false; });
     return () => {
+      // Firefox fires no blur when a focused element is removed, so the keyboard hint is cleared here.
+      refocus.current = host.contains(document.activeElement);
+      setKeyboardFocus(false);
       engine.current = null; controls.current = null;
       created.then(instance => instance.dispose(), () => {});
     };
@@ -139,11 +174,12 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setState(opening); setRotating(false); controls.current = null;
     async function load(created: Promise<Engine>, url = source.url): Promise<void> {
-      const { THREE, SplatMesh, renderer, scene, camera, orbit, requestRender, show } = await created;
+      const { THREE, SplatMesh, renderer, scene, camera, orbit, requestRender, show, setReset } = await created;
       if (!alive) return;
       orbit.autoRotate = false;
-      show(null); // never leave the previous scene on screen under the new name
+      show(null); setReset(null); // never leave the previous scene on screen under the new name
       renderer.domElement.setAttribute("aria-label", `Interactive 3D scene: ${source.name}`);
+      renderer.domElement.setAttribute("aria-describedby", helpId);
       const bytes = source.file ? await source.file.arrayBuffer() : undefined;
       if (!alive) return;
       // Real byte counts as Spark reads the stream (ADR-0005). Updates are coalesced to whole percents (or
@@ -201,7 +237,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
         camera.near = Math.max(radius / 1000, 0.001); camera.far = radius * 100; camera.updateProjectionMatrix();
         orbit.minDistance = radius * 0.03; orbit.maxDistance = radius * 10; orbit.update();
       };
-      reset(); controls.current = { reset, rotate: value => { orbit.autoRotate = value; requestRender(); } };
+      reset(); setReset(reset); controls.current = { reset, rotate: value => { orbit.autoRotate = value; requestRender(); } };
       requestRender();
       setState(current => ({ ...opening, loading: false, count: mesh.packedSplats?.numSplats ?? 0, notice: current.notice }));
     }
@@ -216,7 +252,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
       abort.abort();
       if (pending) { discard(pending); pending = null; }
     };
-  }, [source, generation]);
+  }, [source, generation, helpId]);
   const downloading = state.loading && !source.file && state.loaded > 0;
   const decoding = downloading && state.received;
   const message = source.file ? "Reading your file…" : !downloading ? "Opening your scene…" : decoding ? "Preparing your scene…"
@@ -227,7 +263,13 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   const blocked = state.loading || !!state.error || lost;
   return <div className="viewer" ref={frame}>
     <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
-    <div className="viewer-canvas" ref={container} />
+    <div className="viewer-canvas" ref={container}
+      onFocus={event => setKeyboardFocus(event.target instanceof HTMLCanvasElement && event.target.matches(":focus-visible"))}
+      onBlur={() => setKeyboardFocus(false)}
+      // A click focuses the canvas without :focus-visible; a later viewer key should still show the keyboard hint.
+      onKeyDown={event => { if (event.target instanceof HTMLCanvasElement && keyAction(event)) setKeyboardFocus(true); }} />
+    {/* Hidden: read only as the canvas description, not a second time as page text. */}
+    <p id={helpId} hidden>{KEYBOARD_HELP}.</p>
     <div className="crosshair tl" /><div className="crosshair tr" /><div className="crosshair bl" /><div className="crosshair br" />
     {lost ? <div className="viewer-message error" role="alert"><AlertCircle size={25} aria-hidden="true" /><span>The 3D view stopped because the graphics context was lost (the GPU was reset or the browser reclaimed it).</span><button type="button" onClick={reload}>Reload scene</button></div>
       : <>
@@ -239,6 +281,6 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
       <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => { const promise = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen(); promise?.catch(() => {}); }}><Expand size={16} /></button></div>
     </div>
-    {!blocked && <div className="viewer-hint"><Move size={13} /> Drag to orbit · Scroll to zoom · Right-drag to pan</div>}
+    {!blocked && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : "Drag to orbit · Scroll to zoom · Right-drag to pan"}</div>}
   </div>;
 }

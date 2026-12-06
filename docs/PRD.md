@@ -1,7 +1,7 @@
 # Spatial Camera — Product Requirements (DRAFT)
 
 **Status**: draft, reconstructed from `README.md`, the code at commit `5d136af`, and the 2026-11-16 progress review. Items marked **[OPEN]** need a product owner decision.
-**Last updated**: 2026-11-23
+**Last updated**: 2026-12-06
 
 ## 1. Problem
 
@@ -24,7 +24,7 @@ People want to keep a place or object "as it felt", not as a flat photo. Gaussia
 
 ## 4. User journey and requirements
 
-Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-11-16)
+Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-06, after S0–S11; see [the delivery plan](plan/M0-M1-delivery.md))
 
 ### J1 Capture
 | ID | Requirement | Status |
@@ -40,44 +40,44 @@ Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-11-16)
 | ID | Requirement | Status |
 |---|---|---|
 | R2.1 | Per-capture progress and resumable upload | ✅ |
-| R2.2 | Concurrent uploads (target: 200 photos in < 2 min on 50 Mbps) | ❌ serial today |
+| R2.2 | Concurrent uploads (target: 200 photos in < 2 min on 50 Mbps) | ✅ 4 photos at a time with retries (S5); video in 8 MiB parts, 3 at a time (S10). The 2-minute target is not measured on a real 50 Mbps link |
 
 ### J3 Reconstruct
 | ID | Requirement | Status |
 |---|---|---|
 | R3.1 | Durable queue, atomic claim, lease, stale-job recovery | ✅ (edge cases: see spec §5) |
 | R3.2 | CUDA backend (Nerfstudio splatfacto) | 🟡 not validated end to end |
-| R3.3 | Apple Silicon backend (pycolmap + Brush) | 🟡 uncommitted, untested |
+| R3.3 | Apple Silicon backend (pycolmap + Brush) | ✅ end to end on an M1 Pro for photos (S4) and video (S10) |
 | R3.4 | Report real stages: aligning → training → exporting | ✅ |
 | R3.5 | Actionable failure messages; one-click retry | ✅ |
-| R3.6 | Retries reuse completed stages and never discard a finished splat | ❌ |
-| R3.7 | Fast preview tier (feed-forward) before refined result (ADR-0008) | ❌ |
+| R3.6 | Retries reuse completed stages and never discard a finished splat | 🟡 a finished splat is never discarded or overwritten (S1, S2: per-attempt keys, atomic publish, upload retry and recovery folder); a retry still reruns every stage |
+| R3.7 | Fast preview tier (feed-forward) before refined result (ADR-0008) | ✅ on the Mac backend behind `--preview fast` (S11; ADR-0008 amended to pycolmap + a short Brush run, no model weights). No Nerfstudio preview |
 
 ### J4 View
 | ID | Requirement | Status |
 |---|---|---|
 | R4.1 | Orbit / pan / zoom / auto-rotate / reset / fullscreen | ✅ |
 | R4.2 | View local PLY / SPZ / SPLAT / KSPLAT without upload | ✅ |
-| R4.3 | Compressed (SPZ) and streamed LOD delivery with load progress | ❌ |
-| R4.4 | Keyboard navigation and screen-reader labelling | 🟡 |
+| R4.3 | Compressed (SPZ) and streamed LOD delivery with load progress | 🟡 SPZ streamed with real byte progress, about 7× smaller than the PLY (S5); no level-of-detail tiers |
+| R4.4 | Keyboard navigation and screen-reader labelling | ✅ the scene canvas takes focus: arrow keys orbit, Shift+arrows pan, + / − zoom, Home resets; labelled controls and spoken load progress. Not tested with a real screen reader |
 
 ### J5 Keep and share
 | ID | Requirement | Status |
 |---|---|---|
 | R5.1 | Library of own captures with status | ✅ |
 | R5.2 | Download PLY | ✅ |
-| R5.3 | Rename / delete capture; retention policy | ❌ |
-| R5.4 | Opt-in share link and embed | ❌ |
+| R5.3 | Rename / delete capture; retention policy | ✅ S7: rename, delete with a bounded R2 purge, cron completion and orphan sweep; captures kept until deleted |
+| R5.4 | Opt-in share link and embed | ✅ S8: hashed, revocable tokens, `/s/:token` and `/s/:token/embed`, SPZ only unless the owner allows the PLY |
 | R5.5 | WebXR (headset) viewing **[OPEN]** | ❌ |
 
 ### Cross-cutting
 | ID | Requirement | Status |
 |---|---|---|
 | X1 | Owner-scoped auth via hosting gateway | ✅ |
-| X2 | Stage timing and success metrics recorded per capture | ❌ |
-| X3 | CI runs typecheck, lint, API and browser tests | ❌ |
+| X2 | Stage timing and success metrics recorded per capture | ✅ per-stage timestamps and alignment ratio on each capture (S2, S4 follow-ups); no aggregate dashboard |
+| X3 | CI runs typecheck, lint, API and browser tests | 🟡 CI runs typecheck, lint, the API/client tests, the worker tests and the build (S3); the Playwright browser tests run locally only |
 
-## 5. Success metrics (none instrumented yet)
+## 5. Success metrics (per-capture data recorded since S2; no aggregate reporting yet)
 
 | Metric | Definition | v1 target **[OPEN]** |
 |---|---|---|
