@@ -1,7 +1,7 @@
 # ADR-0007: Deliver compressed SPZ with progressive LOD; keep PLY as an optional download
 
 **Date**: 2026-11-16
-**Status**: SPZ delivery **implemented** in S5 (2026-11-22, pending owner acceptance); progressive LOD still **proposed**
+**Status**: SPZ delivery **implemented** in S5 (2026-11-22, pending owner acceptance); a two-tier progressive LOD **implemented** in S12 (2026-12-07, pending owner acceptance)
 **Deciders**: project owner (pending)
 
 ## Context
@@ -23,7 +23,18 @@ Implemented as decided, apart from LOD:
 
 One deliberate deviation: the SPZ keeps the PLY's coordinate frame instead of converting RDF → RUB as the SPZ spec and reference tools do, so PLY and SPZ results render identically under the viewer's single orientation. Frame handling belongs to defect D7.
 
-**Not done: progressive LOD.** The viewer still renders only after the whole (now ~7× smaller) file has loaded. LOD needs an owner decision on the extra worker step and storage, plus a check of Spark's paging APIs at the pinned version. "First pixels within seconds" below relies on LOD; S5 delivers the size reduction only.
+**Not done in S5: progressive LOD.** The viewer still renders only after the whole (now ~7× smaller) file has loaded. LOD needs an owner decision on the extra worker step and storage, plus a check of Spark's paging APIs at the pinned version. "First pixels within seconds" below relies on LOD; S5 delivers the size reduction only.
+
+## Implementation status (S12, 2026-12-07)
+
+Progressive LOD is implemented as two tiers: a coarse LOD, then the full SPZ (spec §7.13, PRD R4.3). It does not use Spark's paging formats.
+
+- The worker (both backends) builds a coarse LOD from the validated PLY: the 50,000 splats with the highest sigmoid(opacity) × volume, at SH degree 0, with scales grown by up to 1.5× to fill the gaps. It uploads the LOD to `result.lod.spz` before the SPZ and the PLY. Like the SPZ, it is best effort: a failure, or a server without the route, only means no LOD.
+- The API validates the LOD in full (8 MB and 50,000-point caps), stores it in the attempt's folder and publishes it in the PLY's conditional UPDATE, only when it belongs to that same attempt. It is cleared wherever the unpublished SPZ is cleared, and attempt collection keeps the published one. Migration `0007_lod_tier` adds `lod_key` and `lod_bytes`. Owner and share routes serve it as `scene?lod=0` with the scene's caching, and report `lod_bytes`.
+- The Studio, share page and embed show the LOD first with real progress, labelled "a first look". The full scene then downloads behind it under a "Loading full detail…" badge and replaces it in the same WebGL context, keeping the camera if the user has moved it. If the LOD fails, the full scene loads as before.
+- Measured on the S4 Brush scene: the LOD is 0.86 MB against a 4.98 MB SPZ (5.8× less before first pixels), converted in 0.14 s.
+
+Still not done: more than two tiers, paged or tiled LOD for scenes too large to download whole, and a LOD for the S11 preview.
 
 ## Alternatives Considered
 

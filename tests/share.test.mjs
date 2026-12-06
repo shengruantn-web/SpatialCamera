@@ -200,7 +200,7 @@ test('the scene is the SPZ (or the PLY only without one), revalidated by ETag; p
   const id = await readyCapture();
   const { token, share } = await createShare(id);
   const info = await (await pub(`/s/${token}/info`)).json();
-  assert.deepEqual(info, { name: 'Garden <wall>', format: 'spz', scene_bytes: spzBytes.length, download: false, download_bytes: null });
+  assert.deepEqual(info, { name: 'Garden <wall>', format: 'spz', scene_bytes: spzBytes.length, lod_bytes: null, download: false, download_bytes: null });
   const infoText = JSON.stringify(info);
   for (const secret of [id, owner, share.id, 'secret-photo', 'attempts']) assert.ok(!infoText.includes(secret), `info leaks ${secret}`);
 
@@ -222,6 +222,47 @@ test('the scene is the SPZ (or the PLY only without one), revalidated by ETag; p
     const body = Buffer.from(await response.arrayBuffer());
     assert.ok(!body.equals(png) && !body.equals(plyBytes), `${path} served bytes`);
   }
+});
+
+// S12 (ADR-0007, spec §7.13): the coarse LOD is served through a link like the scene, and only while it is live.
+test('a published coarse LOD is served at /scene?lod=0, revalidated by ETag, and dies with the link', async () => {
+  const id = await readyCapture();
+  const lodKey = `${id}/attempts/a1/lod.${randomUUID()}.spz`;
+  const lodBytes = Buffer.from('fake-coarse-lod-bytes');
+  await bucket.put(lodKey, lodBytes);
+  await db.prepare('UPDATE captures SET lod_key=?,lod_bytes=? WHERE id=?').bind(lodKey, lodBytes.length, id).run();
+  const { token, share } = await createShare(id);
+  const info = await (await pub(`/s/${token}/info`)).json();
+  assert.equal(info.lod_bytes, lodBytes.length);
+  assert.equal(info.scene_bytes, spzBytes.length);
+  assert.ok(!JSON.stringify(info).includes('lod.'), 'info never names the key');
+
+  const coarse = await pub(`/s/${token}/scene?lod=0`);
+  assert.equal(coarse.status, 200);
+  assert.equal(coarse.headers.get('content-type'), 'application/x-spz');
+  assert.equal(coarse.headers.get('x-splat-format'), 'spz');
+  assert.equal(coarse.headers.get('cache-control'), 'private, no-cache');
+  assert.deepEqual(Buffer.from(await coarse.arrayBuffer()), lodBytes);
+  const etag = coarse.headers.get('etag');
+  assert.ok(etag);
+  assert.equal((await pub(`/s/${token}/scene?lod=0`, { headers: { 'if-none-match': etag } })).status, 304);
+  assert.deepEqual(Buffer.from(await (await pub(`/s/${token}/scene`)).arrayBuffer()), spzBytes, 'the full scene is unchanged');
+  for (const level of ['1', '', 'x']) assert.equal((await pub(`/s/${token}/scene?lod=${level}`)).status, 404, `lod=${level}`);
+
+  // A capture without a LOD, or one no longer ready, has none to serve.
+  const plain = await createShare(await readyCapture());
+  assert.equal((await (await pub(`/s/${plain.token}/info`)).json()).lod_bytes, null);
+  assert.equal((await pub(`/s/${plain.token}/scene?lod=0`)).status, 404);
+  await db.prepare("UPDATE captures SET status='queued' WHERE id=?").bind(id).run();
+  assert.equal((await pub(`/s/${token}/scene?lod=0`)).status, 404);
+  await db.prepare("UPDATE captures SET status='ready' WHERE id=?").bind(id).run();
+  assert.equal((await pub(`/s/${token}/scene?lod=0`)).status, 200);
+
+  // Revoking the link ends it at once, even for a client holding the ETag.
+  assert.equal((await api(`captures/${id}/shares/${share.id}/revoke`, { method: 'POST' })).status, 200);
+  assert.equal((await pub(`/s/${token}/scene?lod=0`)).status, 404);
+  assert.equal((await pub(`/s/${token}/scene?lod=0`, { headers: { 'if-none-match': etag } })).status, 404);
+  assert.equal((await pub(`/s/${token}/info`)).status, 404);
 });
 
 test('the PLY download is served only with the owner opt-in', async () => {

@@ -1,5 +1,6 @@
 import builtins
 import contextlib
+import gzip
 import http.client
 import http.server
 import importlib.util
@@ -59,6 +60,10 @@ def gaussian_ply_bytes(count=64):
     rows = (struct.pack("<14f", i * 0.1, -i * 0.05, 1.5, 0.2, -0.1, 0.3, 1.0,
                         -3.0, -2.5, -4.0, 1.0, 0.0, 0.0, 0.0) for i in range(count))
     return header + b"".join(rows)
+
+
+LOD_PUT, SPZ_PUT, PLY_PUT = ("/api/worker/capture/result.lod.spz", "/api/worker/capture/result.spz",
+                             "/api/worker/capture/result")
 
 
 class WorkerHandler(http.server.BaseHTTPRequestHandler):
@@ -423,14 +428,17 @@ class WorkerTests(unittest.TestCase):
     def test_spz_uploaded_before_the_publishing_ply(self):
         server = self.server()
         job_root = self.process(gaussian_ply_bytes())
-        self.assertEqual([path for path, _, _ in server.uploads],
-                         ["/api/worker/capture/result.spz", "/api/worker/capture/result"])
-        spz_headers, spz = server.uploads[0][1], server.uploads[0][2]
-        self.assertEqual(spz[:3], b"\x1f\x8b\x08")
-        self.assertEqual(int(spz_headers["Content-Length"]), len(spz))
-        self.assertEqual(spz_headers["X-Job-Lease"], "lease")
-        self.assertEqual(server.uploads[1][2], gaussian_ply_bytes())
+        # S12: the coarse LOD goes first, then the SPZ; the PLY publishes both.
+        self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT, SPZ_PUT, PLY_PUT])
+        for (_, headers, body) in server.uploads[:2]:
+            self.assertEqual(body[:3], b"\x1f\x8b\x08")
+            self.assertEqual(int(headers["Content-Length"]), len(body))
+            self.assertEqual(headers["X-Job-Lease"], "lease")
+        # 64 splats are under the LOD cap: all are kept, without their SH, so the LOD is the smaller file.
+        self.assertEqual(struct.unpack_from("<IB", gzip.decompress(server.uploads[0][2]), 8), (64, 0))
+        self.assertEqual(server.uploads[2][2], gaussian_ply_bytes())
         self.assertIn("SPZ ", self.output.getvalue())
+        self.assertIn("coarse LOD of 64 of 64 splats", self.output.getvalue())
         self.assertIn("Completed capture capture", self.output.getvalue())
         self.assertFalse(job_root.exists())
 
@@ -439,28 +447,26 @@ class WorkerTests(unittest.TestCase):
         for code in (404, 400, 413):
             with self.subTest(code=code):
                 self.reset_job()
-                server = self.server(codes=(code, 200))
+                server = self.server(codes=(200, code, 200))
                 self.process(gaussian_ply_bytes())
-                self.assertEqual([path for path, _, _ in server.uploads],
-                                 ["/api/worker/capture/result.spz", "/api/worker/capture/result"])
+                self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT, SPZ_PUT, PLY_PUT])
                 self.assertIn(f"SPZ upload failed (SPZ upload failed: HTTP {code}.); delivering the PLY only.", self.output.getvalue())
                 self.assertIn("Completed capture capture", self.output.getvalue())
                 self.assertNotIn("failed", [status[2].get("status") for status in server.statuses])
 
     @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
     def test_spz_transient_failures_use_a_short_budget_then_ply(self):
-        server = self.server(codes=(503, 503, 503, 200))
+        server = self.server(codes=(200, 503, 503, 503, 200))
         self.process(gaussian_ply_bytes())
-        self.assertEqual([path for path, _, _ in server.uploads],
-                         ["/api/worker/capture/result.spz"] * 3 + ["/api/worker/capture/result"])
+        self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT] + [SPZ_PUT] * 3 + [PLY_PUT])
         self.assertIn("SPZ upload failed after 3 attempts", self.output.getvalue())
         self.assertIn("Completed capture capture", self.output.getvalue())
 
     @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
     def test_spz_lease_loss_stops_before_the_ply_and_recovers_it(self):
-        server = self.server(codes=(409, 200))
+        server = self.server(codes=(200, 409, 200))
         self.process(gaussian_ply_bytes())
-        self.assertEqual([path for path, _, _ in server.uploads], ["/api/worker/capture/result.spz"])
+        self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT, SPZ_PUT])
         recovered, = self.client.recovery_dir.glob("capture-*.ply")
         self.assertEqual(recovered.read_bytes(), gaussian_ply_bytes())
         self.assertEqual(server.statuses[-1][2]["status"], "failed")
@@ -475,6 +481,45 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([path for path, _, _ in server.uploads], ["/api/worker/capture/result"] * 2)
         self.assertIn("SPZ conversion skipped (ImportError", self.output.getvalue())
         self.assertEqual(self.output.getvalue().count("delivering the PLY only"), 2)
+        self.assertEqual(self.output.getvalue().count("Completed capture capture"), 2)
+
+    @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
+    def test_lod_rejected_or_unknown_route_still_delivers_spz_and_ply(self):
+        for code in (404, 400, 413):  # 404: a server that predates S12.
+            with self.subTest(code=code):
+                self.reset_job()
+                server = self.server(codes=(code, 200))
+                self.process(gaussian_ply_bytes())
+                self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT, SPZ_PUT, PLY_PUT])
+                self.assertIn(f"LOD upload failed (LOD upload failed: HTTP {code}.); delivering without it.",
+                              self.output.getvalue())
+                self.assertIn("Completed capture capture", self.output.getvalue())
+                self.assertNotIn("failed", [status[2].get("status") for status in server.statuses])
+
+    @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
+    def test_lod_lease_loss_stops_before_the_spz_and_recovers_the_ply(self):
+        server = self.server(codes=(409, 200))
+        self.process(gaussian_ply_bytes())
+        self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT])
+        recovered, = self.client.recovery_dir.glob("capture-*.ply")
+        self.assertEqual(recovered.read_bytes(), gaussian_ply_bytes())
+        self.assertEqual(server.statuses[-1][2]["status"], "failed")
+        self.assertIn("LOD upload aborted: HTTP 409", server.statuses[-1][2]["error"])
+
+    @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
+    def test_lod_conversion_failure_or_oversize_delivers_spz_and_ply(self):
+        server = self.server()
+        spz = worker.load_spz()
+        failing = mock.Mock(convert=spz.convert, convert_lod=mock.Mock(side_effect=MemoryError("no room")))
+        with mock.patch.object(worker, "load_spz", return_value=failing):
+            self.process(gaussian_ply_bytes())
+        self.reset_job()
+        with mock.patch.object(worker, "MAX_LOD_BYTES", 16):
+            self.process(gaussian_ply_bytes())
+        self.assertEqual([path for path, _, _ in server.uploads], [SPZ_PUT, PLY_PUT] * 2)
+        self.assertIn("coarse LOD skipped (MemoryError: no room).", self.output.getvalue())
+        self.assertIn("coarse LOD skipped (ValueError: ", self.output.getvalue())
+        self.assertIn("bytes is over the 0 MB limit", self.output.getvalue())
         self.assertEqual(self.output.getvalue().count("Completed capture capture"), 2)
 
     def reset_job(self):

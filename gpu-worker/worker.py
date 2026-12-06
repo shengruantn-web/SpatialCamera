@@ -19,6 +19,7 @@ import urllib.request
 
 
 MAX_SPZ_BYTES = 48 * 1024 * 1024  # Matches the API's cap; SPZ is typically ~1/7 of the PLY.
+MAX_LOD_BYTES = 8 * 1024 * 1024  # S12: the API's cap on the coarse LOD (50,000 splats are about 0.9 MB).
 # S11 (ADR-0008): the licence-clean fast preview is the same pycolmap + Brush chain on fewer, smaller frames
 # and far fewer steps. No model weights, so nothing here needs a licence decision beyond the full pipeline's.
 # Alignment needs more pixels than training: on the 64-photo South Building set, 40 frames registered
@@ -345,9 +346,34 @@ class Worker:
             # Includes HTTP 404 from a server that predates SPZ, and 400/413 rejections.
             print(f"Capture {job_id}: SPZ upload failed ({exc}); delivering the PLY only.", flush=True)
 
+    def convert_lod(self, job_id, ply_path, lod_path):
+        """S12 (ADR-0007): best-effort coarse LOD of the validated PLY, which viewers show while the full scene
+        downloads. Returns its path, or None to deliver without one."""
+        try:
+            stats = load_spz().convert_lod(ply_path, lod_path)
+            if stats["lod_bytes"] > MAX_LOD_BYTES:
+                raise ValueError(f"{stats['lod_bytes']} bytes is over the {MAX_LOD_BYTES // (1024 * 1024)} MB limit")
+        except Exception as exc:  # Never fail a finished capture over the preview tier.
+            print(f"Capture {job_id}: coarse LOD skipped ({type(exc).__name__}: {exc}).", flush=True)
+            return None
+        print(f"Capture {job_id}: coarse LOD of {stats['points']} of {stats['source_points']} splats, "
+              f"{stats['lod_bytes']} bytes, grown x{stats['growth']:g}, in {stats['seconds']:g}s.", flush=True)
+        return lod_path
+
+    def upload_lod(self, job_id, lease, path, lease_lost):
+        """S12: uploads the coarse LOD before the SPZ and the publishing PLY. Only a lost lease is fatal."""
+        try:
+            self.upload_result(job_id, lease, path, lease_lost, endpoint="result.lod.spz",
+                               retry_delays=self.retry_delays[:2])
+        except RuntimeError as exc:
+            if lease_lost.is_set():
+                raise
+            # Includes HTTP 404 from a server that predates S12, and 400/413 rejections.
+            print(f"Capture {job_id}: LOD upload failed ({exc}); delivering without it.", flush=True)
+
     def upload_result(self, job_id, lease, path, lease_lost, *, endpoint="result", retry_delays=None,
                       probe_status="exporting"):
-        label = {"result": "Result", "preview.spz": "Preview"}.get(endpoint, "SPZ")
+        label = {"result": "Result", "preview.spz": "Preview", "result.lod.spz": "LOD"}.get(endpoint, "SPZ")
         retry_delays = self.retry_delays if retry_delays is None else tuple(retry_delays)
         if lease_lost.is_set():
             raise RuntimeError(f"The processing lease was lost before {label.lower()} upload.")
@@ -621,8 +647,11 @@ class Worker:
                     raise RuntimeError("This splat exceeds the prototype's 90 MB delivery limit. Try a smaller scene.")
                 validate_ply(results[0])
                 validated_result = results[0]
-                # SPZ first: the PLY PUT publishes the capture and attaches this attempt's SPZ.
+                # LOD and SPZ first: the PLY PUT publishes the capture and attaches this attempt's LOD and SPZ.
                 spz_path = self.convert_spz(job_id, results[0], root / "result.spz")
+                lod_path = self.convert_lod(job_id, results[0], root / "result.lod.spz")  # S12
+                if lod_path is not None:
+                    self.upload_lod(job_id, lease, lod_path, lease_lost)
                 if spz_path is not None:
                     self.upload_spz(job_id, lease, spz_path, lease_lost)
                 self.upload_result(job_id, lease, results[0], lease_lost)

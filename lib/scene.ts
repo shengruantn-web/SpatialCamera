@@ -72,6 +72,32 @@ export function attemptController(parent: AbortSignal) {
 }
 
 /**
+ * S12 (ADR-0007, spec §7.13): what a load is fetching. `scene` is the only download of a plain load; `coarse` is
+ * the small LOD fetched first, while the screen is still empty; `detail` is the full scene downloading behind a
+ * LOD that is already on screen.
+ */
+export type LoadPhase = "scene" | "coarse" | "detail";
+export const megabytes = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+const PHASE_WORDS: Record<LoadPhase, { opening: string; preparing: string; downloading: string; spoken: string }> = {
+  scene: { opening: "Opening your scene", preparing: "Preparing your scene", downloading: "Downloading · ", spoken: "Downloading your scene" },
+  coarse: { opening: "Opening your scene", preparing: "Preparing a first look", downloading: "Downloading a first look · ", spoken: "Downloading a first look" },
+  detail: { opening: "Loading full detail", preparing: "Preparing full detail", downloading: "Loading full detail… ", spoken: "Loading full detail" },
+};
+/**
+ * The progress line for real byte counts (ADR-0005), and what a screen reader hears instead (no byte counts,
+ * which would be re-announced on every update; whole quarters at most). The coarse LOD is called a first look
+ * and the download behind it full detail, so a coarse scene is never presented as the finished one.
+ */
+export function progressText(phase: LoadPhase, { loaded, total, received }: { loaded: number; total: number; received: boolean }) {
+  const words = PHASE_WORDS[phase];
+  if (!loaded) return { text: `${words.opening}…`, spoken: words.opening };
+  if (received) return { text: `${words.preparing}…`, spoken: words.preparing };
+  return total
+    ? { text: `${words.downloading}${megabytes(loaded)} of ${megabytes(total)}`, spoken: `${words.spoken}, ${Math.floor(loaded / total * 4) * 25}%` }
+    : { text: `${words.downloading}${megabytes(loaded)}`, spoken: words.spoken };
+}
+
+/**
  * What the viewer says when a scene fails, decided by where the error came from rather than its message:
  * a download (retryable), building the engine (the browser cannot run WebGL2), or decoding the file.
  */

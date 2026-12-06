@@ -240,7 +240,7 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     const bucket = await fresh.getR2Bucket('BUCKET');
     await bucket.put('legacy/result.ply', splat(7));
     await bucket.put('legacy/images/img', png);
-    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */]);
+    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */]);
     assert.deepEqual(await applyMigrations(db), []);
     const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'").all()).results.map(r => r.name).sort();
     assert.deepEqual(indexes, ['captures_gc_pending_idx', 'captures_owner_created_idx', 'captures_status_created_idx', 'captures_status_updated_idx', 'images_capture_uploaded_idx', 'shares_capture_created_idx', 'shares_token_hash_idx' /* S8 */]);
@@ -253,6 +253,9 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     // S11: legacy captures have no preview.
     const preview = await db.prepare("SELECT previewing_at,preview_key,preview_bytes FROM captures WHERE id='legacy'").first();
     assert.deepEqual({ ...preview }, { previewing_at: null, preview_key: null, preview_bytes: null });
+    // S12: nor a coarse LOD.
+    const lod = await db.prepare("SELECT lod_key,lod_bytes FROM captures WHERE id='legacy'").first();
+    assert.deepEqual({ ...lod }, { lod_key: null, lod_bytes: null });
     const get = (path, method = 'GET') => fresh.dispatchFetch(`http://localhost/api/${path}`, { method, headers: { 'oai-authenticated-user-email': owner } });
     const detail = await (await get('captures/legacy')).json();
     assert.equal(detail.capture.uploaded_count, 1, 'past uploading, uploaded_count reads as image_count');
@@ -1013,4 +1016,141 @@ test('a failed or expired previewing attempt drops its preview, and a retry star
   assert.equal((await worker(`${second.id}/preview.spz`, 'PUT', spzFixture(200), second.lease)).status, 409);
   await gcRun();
   assert.deepEqual(await previewKeys(capture.id), [], 'GC removes previews of failed attempts');
+});
+
+// ---- S12: progressive LOD (ADR-0007, spec §7.13) ---------------------------------------------------
+const MAX_LOD_BYTES = 8 * 1024 * 1024;
+const lodFixture = (points = 500, seed = 3) => spzFixture(points, { shDegree: 0, seed });
+const lodKeys = async id => (await listKeys(`${id}/`)).filter(k => /\/lod\.[0-9a-f-]{36}\.spz$/.test(k));
+const lodRow = async id => ({ ...(await (await mf.getD1Database('DB')).prepare('SELECT lod_key,lod_bytes FROM captures WHERE id=?').bind(id).first()) });
+
+test('a coarse LOD is recorded while exporting, published with the PLY and served at ?lod=0', async () => {
+  const { capture, job } = await queuedAndClaimed();
+  // Only the exporting stage may send one; earlier it is refused without ending the attempt.
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lodFixture(), job.lease)).status, 409);
+  assert.equal((await view(capture.id)).status, 'aligning');
+  await toExporting(job);
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lodFixture(), 'other-lease')).status, 409);
+  const invalid = {
+    'not an SPZ': Buffer.from('not an spz at all'),
+    'more than 50,000 splats': lodFixture(50_001),
+    'data shorter than the declared count': spzFixture(500, { shDegree: 0, declared: 510 }),
+  };
+  for (const [name, body] of Object.entries(invalid)) {
+    assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', body, job.lease)).status, 400, name);
+  }
+  const oversized = await worker(`${job.id}/result.lod.spz`, 'PUT', Buffer.alloc(MAX_LOD_BYTES + 1), job.lease)
+    .then(response => response.status, error => error?.cause?.code ?? error?.code ?? String(error));
+  assert.ok([413, 'ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'].includes(oversized), `oversized LOD refused (got ${oversized})`);
+  assert.deepEqual(await listKeys(`${capture.id}/attempts/`), [], 'nothing rejected is stored');
+  assert.equal((await view(capture.id)).status, 'exporting', 'a rejected LOD does not end the attempt');
+
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lodFixture(50_000, 4), job.lease)).status, 200, 'exactly the cap is accepted');
+  const lod = lodFixture(600, 5);
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lod, job.lease)).status, 200);
+  assert.equal((await lodKeys(capture.id)).length, 1, 'a replaced LOD is deleted');
+  // Recorded, not published: nothing is visible or served before `ready`.
+  assert.equal((await view(capture.id)).lod_bytes, null);
+  assert.equal((await request(`captures/${capture.id}/scene?lod=0`)).status, 409);
+
+  const spz = spzFixture();
+  assert.equal((await worker(`${job.id}/result.spz`, 'PUT', spz, job.lease)).status, 200);
+  assert.equal((await worker(`${job.id}/result`, 'PUT', splat(12), job.lease)).status, 200);
+  const ready = await view(capture.id);
+  assert.deepEqual([ready.status, ready.spz_bytes, ready.lod_bytes], ['ready', spz.length, lod.length]);
+  const text = JSON.stringify(ready);
+  assert.ok(!('lod_key' in ready) && !text.includes('attempts/') && !text.includes('.spz'), 'no R2 key is exposed');
+  const keys = await listKeys(`${capture.id}/attempts/`);
+  assert.equal(keys.length, 3);
+  assert.equal(new Set(keys.map(k => k.replace(/\/[^/]+$/, ''))).size, 1, 'PLY, SPZ and LOD live under one attempt');
+
+  const coarse = await request(`captures/${capture.id}/scene?lod=0&v=${ready.ready_at}`);
+  assert.equal(coarse.status, 200);
+  assert.equal(coarse.headers.get('content-type'), 'application/x-spz');
+  assert.equal(coarse.headers.get('x-splat-format'), 'spz');
+  assert.equal(coarse.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(coarse.headers.get('content-length'), String(lod.length));
+  assert.deepEqual(Buffer.from(await coarse.arrayBuffer()), lod);
+  const unversioned = await request(`captures/${capture.id}/scene?lod=0`);
+  assert.equal(unversioned.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await unversioned.arrayBuffer()), lod);
+  assert.equal((await request(`captures/${capture.id}/scene?lod=1`)).status, 400);
+  assert.deepEqual(Buffer.from(await (await request(`captures/${capture.id}/scene?v=${ready.ready_at}`)).arrayBuffer()), spz, 'the full scene is unchanged');
+  assert.equal((await request(`captures/${capture.id}/scene?lod=0`, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid' })).status, 404);
+
+  // A repeat from the publishing attempt is acknowledged and changes nothing.
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lodFixture(700, 6), job.lease)).status, 200);
+  assert.deepEqual(await view(capture.id), ready);
+  // GC keeps the published LOD and removes another attempt's.
+  const stray = `${capture.id}/attempts/${'f'.repeat(32)}/lod.00000000-0000-0000-0000-000000000000.spz`;
+  await (await mf.getR2Bucket('BUCKET')).put(stray, 'stray');
+  await (await mf.getD1Database('DB')).prepare('UPDATE captures SET gc_pending=1 WHERE id=?').bind(capture.id).run();
+  for (let run = 0; run < 6; run++) await gcRun();
+  assert.deepEqual((await listKeys(`${capture.id}/attempts/`)).sort(), keys.sort());
+  assert.deepEqual(Buffer.from(await (await request(`captures/${capture.id}/scene?lod=0`)).arrayBuffer()), lod);
+});
+
+test('without a LOD ?lod=0 is 404; a LOD publishes beside a PLY-only result', async () => {
+  {
+    const { capture, job } = await queuedAndClaimed();
+    await toExporting(job);
+    assert.equal((await worker(`${job.id}/result.spz`, 'PUT', spzFixture(), job.lease)).status, 200);
+    assert.equal((await worker(`${job.id}/result`, 'PUT', splat(13), job.lease)).status, 200);
+    assert.equal((await view(capture.id)).lod_bytes, null);
+    assert.equal((await request(`captures/${capture.id}/scene?lod=0`)).status, 404);
+    assert.equal((await request(`captures/${capture.id}/scene`)).headers.get('x-splat-format'), 'spz');
+  }
+  {
+    const { capture, job } = await queuedAndClaimed();
+    await toExporting(job);
+    const lod = lodFixture(400, 7);
+    assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lod, job.lease)).status, 200);
+    const ply = splat(14);
+    assert.equal((await worker(`${job.id}/result`, 'PUT', ply, job.lease)).status, 200);
+    const ready = await view(capture.id);
+    assert.deepEqual([ready.spz_bytes, ready.lod_bytes], [null, lod.length]);
+    assert.deepEqual(Buffer.from(await (await request(`captures/${capture.id}/scene?lod=0`)).arrayBuffer()), lod);
+    const scene = await request(`captures/${capture.id}/scene`);
+    assert.equal(scene.headers.get('x-splat-format'), 'ply');
+    assert.deepEqual(Buffer.from(await scene.arrayBuffer()), ply);
+  }
+});
+
+test("failure, expiry and a new claim clear the LOD; GC deletes it; another attempt's LOD never publishes", async () => {
+  const db = await mf.getD1Database('DB');
+  const { capture, job: first } = await queuedAndClaimed();
+  await toExporting(first);
+  assert.equal((await worker(`${first.id}/result.lod.spz`, 'PUT', lodFixture(), first.lease)).status, 200);
+  assert.equal((await worker(`${first.id}/status`, 'PATCH', { status: 'failed', error: 'Out of memory.' }, first.lease)).status, 200);
+  assert.deepEqual(await lodRow(capture.id), { lod_key: null, lod_bytes: null });
+  for (let run = 0; run < 6; run++) await gcRun();
+  assert.deepEqual(await lodKeys(capture.id), [], "GC removes the failed attempt's LOD");
+
+  // A second attempt records a LOD and stops responding: the sweep clears it.
+  assert.equal((await request(`captures/${capture.id}/submit`, 'POST')).status, 200);
+  const second = await claim(capture.id);
+  await toExporting(second);
+  assert.equal((await worker(`${second.id}/result.lod.spz`, 'PUT', lodFixture(), second.lease)).status, 200);
+  await db.prepare('UPDATE captures SET updated_at=? WHERE id=?').bind(Date.now() - 11 * 60_000, capture.id).run();
+  await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+  await settle();
+  assert.equal((await view(capture.id)).status, 'failed');
+  assert.deepEqual(await lodRow(capture.id), { lod_key: null, lod_bytes: null });
+  assert.equal((await worker(`${second.id}/result.lod.spz`, 'PUT', lodFixture(), second.lease)).status, 409, 'its late LOD is refused');
+
+  // A third attempt publishes a PLY only. Even a LOD left on the row by another attempt (which claim,
+  // failure and expiry rule out) is dropped by the publish rather than served.
+  assert.equal((await request(`captures/${capture.id}/submit`, 'POST')).status, 200);
+  const third = await claim(capture.id);
+  assert.deepEqual(await lodRow(capture.id), { lod_key: null, lod_bytes: null });
+  await toExporting(third);
+  const foreign = `${capture.id}/attempts/${'9'.repeat(32)}/lod.x.spz`;
+  await db.prepare('UPDATE captures SET lod_key=?,lod_bytes=10 WHERE id=?').bind(foreign, capture.id).run();
+  assert.equal((await worker(`${third.id}/result`, 'PUT', splat(15), third.lease)).status, 200);
+  assert.equal((await view(capture.id)).lod_bytes, null);
+  assert.deepEqual(await lodRow(capture.id), { lod_key: null, lod_bytes: null });
+  assert.equal((await request(`captures/${capture.id}/scene?lod=0`)).status, 404);
+  assert.equal((await worker(`${first.id}/result.lod.spz`, 'PUT', lodFixture(), first.lease)).status, 409);
+  await settle();
+  assert.deepEqual(await lodKeys(capture.id), []);
 });

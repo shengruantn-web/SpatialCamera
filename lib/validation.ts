@@ -78,6 +78,12 @@ export function isGaussianPly(header: string) {
 export const MAX_PLY_BYTES = 90 * 1024 * 1024;
 export const MAX_SPZ_BYTES = 48 * 1024 * 1024;
 export const MAX_SPLAT_POINTS = 10_000_000;
+/**
+ * S12 (ADR-0007): the coarse LOD a worker sends beside the full SPZ. 50,000 splats at SH degree 0 inflate
+ * to about 1 MB, so 8 MB of gzip is generous; both caps keep it quick to fetch and cheap to vet.
+ */
+export const MAX_LOD_POINTS = 50_000;
+export const MAX_LOD_BYTES = 8 * 1024 * 1024;
 const SPZ_MAGIC = 0x5053474e; // "NGSP"
 const SPZ_SH_DIMS = [0, 3, 8, 15];
 /** Decompressed size of a legacy SPZ: the header, then per point position (3×24 bit), alpha, color,

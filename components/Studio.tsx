@@ -100,6 +100,7 @@ export default function Studio() {
   const readyId = active?.id;
   const readyAt = active?.ready_at;
   const hasSpz = !!active?.spz_bytes;
+  const hasLod = !!active?.lod_bytes; // S12
   // S11 (ADR-0008): while the attempt is processing, its fast preview (if any) stands in for the scene.
   // Keyed on a string, not on the stage: moving from previewing to aligning, training or exporting must not
   // hand the viewer a new source, or it would re-download the same preview and reset the camera.
@@ -110,14 +111,15 @@ export default function Studio() {
   const isReady = activeStatus === "ready";
   // The scene route serves the compact SPZ when the worker delivered one (else the PLY); `v` names the
   // published version, so the browser may cache it as immutable. If an SPZ will not decode, the viewer
-  // falls back to the PLY archive.
+  // falls back to the PLY archive. S12: a coarse LOD, when published, is shown first (same caching).
   const displaySource = useMemo<SceneSource>(() => isReady ? {
     name: activeName!, url: `/api/captures/${readyId}/scene?v=${readyAt}`,
     fallbackUrl: hasSpz ? `/api/captures/${readyId}/result.ply` : undefined,
+    lodUrl: hasLod ? `/api/captures/${readyId}/scene?lod=0&v=${readyAt}` : undefined,
   } : previewVersion ? {
     name: activeName!, url: `/api/captures/${readyId}/preview?v=${previewVersion}`, preview: true,
     caption: "Quick preview · a rough draft while the full scene is built",
-  } : source, [readyId, readyAt, isReady, activeName, hasSpz, previewVersion, source]);
+  } : source, [readyId, readyAt, isReady, activeName, hasSpz, hasLod, previewVersion, source]);
   useEffect(() => {
     const prevent = (e: BeforeUnloadEvent) => { e.preventDefault(); };
     if (busy) window.addEventListener("beforeunload", prevent);

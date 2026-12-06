@@ -5,6 +5,8 @@ export type Capture = {
   error: string | null; result_bytes: number | null;
   // Size of the SPZ the viewer loads; null when only the PLY was delivered (it then loads the PLY).
   spz_bytes?: number | null;
+  // S12 (ADR-0007): size of the coarse LOD shown first while the scene downloads; null when there is none.
+  lod_bytes?: number | null;
   // Stage entry times (ms) for the current attempt, and the worker-reported alignment ratio (0..1).
   queued_at?: number | null; aligning_at?: number | null; training_at?: number | null; exporting_at?: number | null;
   ready_at?: number | null; failed_at?: number | null; alignment_ratio?: number | null;

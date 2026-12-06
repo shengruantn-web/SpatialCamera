@@ -1,5 +1,6 @@
 import {
   isGaussianPly, isGzip, isImage, parseSpzHeader, parseWorkerMetrics, validateManifest, validateName, MAX_IMAGE_BYTES, MAX_PLY_BYTES, MAX_SPZ_BYTES,
+  MAX_LOD_BYTES, MAX_LOD_POINTS, MAX_SPLAT_POINTS, // S12
   isVideo, validateVideoManifest, videoPartBytes, videoParts, VIDEO_PART_BYTES, VIDEO_TYPES,
 } from "../lib/validation";
 import { handleOwnerShares } from "./share"; // S8
@@ -17,6 +18,7 @@ type Job = {
   source_kind: "photos" | "video"; video_key: string | null; video_upload_id: string | null; video_bytes: number | null;
   video_mime: string | null; video_uploaded: number; keep_video: number;
   preview_key: string | null; preview_bytes: number | null; // S11 (ADR-0008)
+  lod_key: string | null; lod_bytes: number | null; // S12 (ADR-0007)
 };
 type ImageRow = { id: string; name: string; bytes: number; mime: string; uploaded: number; object_key: string | null };
 // S11 (ADR-0008): `previewing` comes first, and only for a worker that asked for it at claim.
@@ -31,7 +33,8 @@ const STALE_ERROR = "The processor stopped responding. Retry this capture when i
 const publicFields = ["id", "name", "status", "created_at", "updated_at", "image_count", "uploaded_count", "error", "result_bytes",
   "spz_bytes", "queued_at", "aligning_at", "training_at", "exporting_at", "ready_at", "failed_at", "alignment_ratio",
   "source_kind", "video_bytes", "video_uploaded", "keep_video", "video_stored", // S10
-  "previewing_at", "preview_bytes"] as const; // S11
+  "previewing_at", "preview_bytes", // S11
+  "lod_bytes"] as const; // S12
 // S10: `video_stored` is derived, so the video's R2 key never leaves the server.
 const VIDEO_STORED = "(video_key IS NOT NULL AND video_uploaded=1)";
 const publicColumns = publicFields.map(field => field === "video_stored" ? `${VIDEO_STORED} AS video_stored` : field).join(",");
@@ -41,9 +44,10 @@ const publicColumns = publicFields.map(field => field === "video_stored" ? `${VI
 // `spz_bytes` is recorded by the attempt's SPZ PUT while it is still exporting, but describes a scene only
 // once that attempt publishes, so it reads as null before `ready`. S11: `preview_bytes` is the reverse: it
 // describes the preview the owner may load, which exists only while the attempt is still processing.
+// S12: `lod_bytes` is recorded and published like `spz_bytes`, so it too reads as null before `ready`.
 const toPublic = (row: Record<string, unknown>) => Object.fromEntries(publicFields.map(field =>
   [field, (field === "uploaded_count" && row.status !== "uploading" ? row.image_count
-    : field === "spz_bytes" && row.status !== "ready" ? null
+    : (field === "spz_bytes" || field === "lod_bytes") && row.status !== "ready" ? null
     : field === "preview_bytes" && !active.includes(String(row.status)) ? null
     : field === "video_stored" && !("video_stored" in row) ? Number(row.video_key != null && row.video_uploaded === 1) : row[field]) ?? null]));
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
@@ -52,9 +56,9 @@ function fail(message: string, status = 400): never { throw new ApiError(message
 
 /**
  * What an attempt recorded but did not publish, cleared whenever it stops (fails, expires) or a new attempt
- * claims: its SPZ, and S11 its preview. Attempt GC deletes the objects once nothing references them.
+ * claims: its SPZ, S11 its preview and S12 its LOD. Attempt GC deletes the objects once nothing references them.
  */
-const UNPUBLISHED_CLEARED = "spz_key=NULL,spz_bytes=NULL,preview_key=NULL,preview_bytes=NULL";
+const UNPUBLISHED_CLEARED = "spz_key=NULL,spz_bytes=NULL,preview_key=NULL,preview_bytes=NULL,lod_key=NULL,lod_bytes=NULL";
 const isStale = (row: { status?: unknown; updated_at?: unknown }, now: number) =>
   active.includes(String(row.status)) && Number(row.updated_at) < now - LEASE_TTL_MS;
 /**
@@ -111,6 +115,9 @@ type Published = Pick<Job, "status" | "result_key" | "spz_key" | "spz_bytes">;
 /** The SPZ a ready capture serves, if any. S8: exported for worker/share.ts. */
 export const publishedSpzKey = (row: Published) => row.status !== "ready" || row.spz_bytes == null ? null
   : row.spz_key ?? (row.result_key && /\/result\.ply$/.test(row.result_key) ? legacySpzKeyFor(row.result_key) : null);
+/** S12 (ADR-0007): the coarse LOD a ready capture serves before its full scene, if its attempt sent one. */
+export const publishedLodKey = (row: Pick<Job, "status" | "lod_key" | "lod_bytes">) =>
+  row.status === "ready" && row.lod_bytes != null ? row.lod_key : null;
 const GC_LIST_LIMIT = 100;
 const GC_CAPTURES_PER_RUN = 10;
 const GC_PAGES_PER_CAPTURE = 5;
@@ -149,7 +156,7 @@ const deleteAttempt = (bucket: R2Bucket, dir: string, why: string) =>
   deleteUnder(bucket, `${dir}/`).catch(error => console.error(`Could not delete ${why}`, dir, error));
 /**
  * Attempt garbage collection (C3, spec §7.7). Every claim marks its capture `gc_pending`. Once the capture
- * is terminal, everything under `{id}/attempts/` except the published PLY and SPZ is garbage: an attempt
+ * is terminal, everything under `{id}/attempts/` except the published PLY, SPZ and LOD is garbage: an attempt
  * that died between its SPZ and its PLY, a superseded attempt, a duplicate PUT that lost. For a `failed`
  * capture, objects stored after it failed are left alone in case they belong to a newer attempt (the owner
  * may resubmit between this read and the listing); that attempt's own checks clean them up.
@@ -164,11 +171,11 @@ const deleteAttempt = (bucket: R2Bucket, dir: string, why: string) =>
 async function collectCapture(env: Pick<ApiEnv, "DB" | "BUCKET">, id: string, budget: Budget) {
   if (budget.left < GC_MIN_PER_CAPTURE) return false;
   spend(budget);
-  const row = await env.DB.prepare("SELECT status,result_key,spz_key,spz_bytes,updated_at,source_kind,video_key,keep_video FROM captures WHERE id=?").bind(id)
-    .first<Published & Pick<Job, "source_kind" | "video_key" | "keep_video"> & { updated_at: number }>();
+  const row = await env.DB.prepare("SELECT status,result_key,spz_key,spz_bytes,lod_key,lod_bytes,updated_at,source_kind,video_key,keep_video FROM captures WHERE id=?").bind(id)
+    .first<Published & Pick<Job, "lod_key" | "lod_bytes" | "source_kind" | "video_key" | "keep_video"> & { updated_at: number }>();
   if (!row || (row.status !== "ready" && row.status !== "failed")) return false;
   const video = row.status === "ready" && row.source_kind === "video"; // S10
-  const keep = new Set([row.status === "ready" ? row.result_key : null, publishedSpzKey(row)].filter(Boolean));
+  const keep = new Set([row.status === "ready" ? row.result_key : null, publishedSpzKey(row), publishedLodKey(row)].filter(Boolean));
   // Two in reserve: the mark update below, and recording a failure should the next call throw; S10: two
   // more for the video prefix's list and delete.
   const more = await deleteUnder(env.BUCKET, `${id}/attempts/`,
@@ -428,9 +435,9 @@ function exactInflation(expected: number): SplatCheck {
     },
   };
 }
-const SPZ: SplatFormat = {
-  label: "SPZ", max: MAX_SPZ_BYTES, contentType: "application/x-spz",
-  invalid: "Expected a complete gzip SPZ (version 2 or 3) whose data matches its header.",
+/** S12: the full scene and the coarse LOD share one SPZ check; only the size and point caps differ. */
+const spzFormat = (label: string, max: number, maxPoints: number, invalid: string): SplatFormat => ({
+  label, max, contentType: "application/x-spz", invalid,
   async inspect(prefix, length) {
     if (!isGzip(prefix)) return null;
     // Inflate only the prefix, and only far enough to read the 16-byte header. A prefix cut mid-stream
@@ -452,9 +459,13 @@ const SPZ: SplatFormat = {
     } catch { /* A corrupt stream, or a prefix cut before 16 output bytes; judged below. */ }
     await reader.cancel().catch(() => {});
     const parsed = filled === 16 ? parseSpzHeader(header, length) : null;
-    return parsed ? exactInflation(parsed.rawBytes) : null;
+    return parsed && parsed.points <= maxPoints ? exactInflation(parsed.rawBytes) : null;
   },
-};
+});
+const SPZ = spzFormat("SPZ", MAX_SPZ_BYTES, MAX_SPLAT_POINTS,
+  "Expected a complete gzip SPZ (version 2 or 3) whose data matches its header.");
+const LOD_SPZ = spzFormat("LOD SPZ", MAX_LOD_BYTES, MAX_LOD_POINTS,
+  `Expected a complete gzip SPZ (version 2 or 3) of at most ${MAX_LOD_POINTS.toLocaleString("en-US")} splats whose data matches its header.`);
 class InvalidSplat extends Error {}
 async function storeSplat(request: Request, bucket: R2Bucket, key: string, format: SplatFormat = PLY, deadline = Infinity) {
   const late = () => { if (Date.now() > deadline) throw new Error("The upload outlived the request deadline."); }; // S7 (§7.10)
@@ -686,7 +697,8 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       // `result.spz` stores and records the attempt's SPZ without publishing; `result` stores the PLY and
       // publishes the attempt in one conditional UPDATE. Workers that predate SPZ only ever send `result`.
       // S11: `preview.spz` stores and records the attempt's preview while it is `previewing`.
-      const isResultPut = ["result", "result.spz", "preview.spz"].includes(path[3]) && request.method === "PUT";
+      // S12: `result.lod.spz` stores and records the attempt's coarse LOD, which publishes with the PLY like the SPZ.
+      const isResultPut = ["result", "result.spz", "result.lod.spz", "preview.spz"].includes(path[3]) && request.method === "PUT";
       const attemptDir = isResultPut && job && lease ? await attemptDirFor(job.id, lease) : null;
       // Idempotent finalisation: the attempt that published may repeat its PUTs (e.g. the response was
       // lost) and gets 200 without writing anything. Recognised by its published key's attempt directory,
@@ -776,23 +788,26 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
           await expireCapture(env.DB, job.id, at);
           fail("Job lease expired.", 409);
         };
-        if (path[3] === "result.spz") {
-          const spzKey = uploadKeyIn(dir, "spz");
-          const bytes = await storeSplat(request, env.BUCKET, spzKey, SPZ, deadline); // S7: deadline
+        // S12 (spec §7.13): the coarse LOD goes through the same steps as the SPZ, into its own columns.
+        const sidecar = path[3] === "result.spz" ? "spz" : path[3] === "result.lod.spz" ? "lod" : null;
+        if (sidecar) {
+          const spzKey = sidecar === "spz" ? uploadKeyIn(dir, "spz") : `${dir}/lod.${crypto.randomUUID()}.spz`;
+          const bytes = await storeSplat(request, env.BUCKET, spzKey, sidecar === "spz" ? SPZ : LOD_SPZ, deadline); // S7: deadline
           // Recorded on the row, not published: the attempt's PLY PUT publishes it. The UPDATE holds only
           // while this lease is live and still exporting, so a recorded SPZ can never replace a published
           // one, and an SPZ that loses that race was never referenced (C2). Same batch, same snapshot:
-          // the SELECT names the SPZ this one replaces.
+          // the SELECT names the SPZ this one replaces. `sidecar` is one of two literals, so naming its
+          // columns is safe.
           const done = Date.now();
           // S7: committing() deletes the object if the batch throws.
           const [previous, recorded] = await committing(env.BUCKET, spzKey, () => env.DB.batch([
-            env.DB.prepare("SELECT spz_key FROM captures WHERE id=?").bind(job.id),
-            env.DB.prepare("UPDATE captures SET spz_key=?,spz_bytes=? WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
+            env.DB.prepare(`SELECT ${sidecar}_key AS replaced FROM captures WHERE id=?`).bind(job.id),
+            env.DB.prepare(`UPDATE captures SET ${sidecar}_key=?,${sidecar}_bytes=? WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?`)
               .bind(spzKey, bytes, job.id, lease, done - LEASE_TTL_MS),
           ]));
           if (!recorded.meta.changes) return await unpublished(spzKey, done);
-          const replaced = (previous.results[0] as { spz_key: string | null } | undefined)?.spz_key;
-          if (replaced && replaced !== spzKey) await env.BUCKET.delete(replaced).catch(error => console.error("Could not delete replaced SPZ", replaced, error));
+          const replaced = (previous.results[0] as { replaced: string | null } | undefined)?.replaced;
+          if (replaced && replaced !== spzKey) await env.BUCKET.delete(replaced).catch(error => console.error(`Could not delete replaced ${sidecar.toUpperCase()}`, replaced, error));
           return json({ ok: true });
         }
         const key = uploadKeyIn(dir, "ply");
@@ -804,8 +819,11 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // so a capture is never ready with one format of one attempt and the other of another.
         const done = Date.now();
         // S11: the finished scene supersedes the preview; attempt GC (just below) deletes its object.
-        const result = await committing(env.BUCKET, key, () => env.DB.prepare("UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL,preview_key=NULL,preview_bytes=NULL WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
-          .bind(key, bytes, done, done, job.id, lease, done - LEASE_TTL_MS).run()); // S7: committing()
+        // S12: the LOD this attempt recorded publishes too. Claim, failure and expiry clear it, so it is
+        // already this attempt's; the prefix test (SET reads the old row) keeps any other attempt's out.
+        const own = `${dir}/`;
+        const result = await committing(env.BUCKET, key, () => env.DB.prepare("UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL,preview_key=NULL,preview_bytes=NULL,lod_bytes=CASE WHEN substr(lod_key,1,?)=? THEN lod_bytes END,lod_key=CASE WHEN substr(lod_key,1,?)=? THEN lod_key END WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
+          .bind(key, bytes, done, done, own.length, own, own.length, own, job.id, lease, done - LEASE_TTL_MS).run()); // S7: committing()
         if (!result.meta.changes) return await unpublished(key, done);
         // Earlier attempts' leftovers go now; anything this misses stays marked for the cron (C3).
         await collectPublished(env, job.id).catch(error => console.error("Attempt garbage collection failed", job.id, error));
@@ -952,7 +970,12 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
     // What the viewer loads: the SPZ when the attempt published one, otherwise the PLY.
     if (path[3] === "scene" && request.method === "GET") {
       if (job.status !== "ready") fail("The scene is not ready yet.", 409);
-      const spzKey = publishedSpzKey(job);
+      // S12 (spec §7.13): `?lod=0` is the coarse LOD published with the scene; 404 when the attempt sent none.
+      const level = url.searchParams.get("lod");
+      if (level !== null && level !== "0") fail("Unknown level of detail.", 400);
+      const lodKey = level === "0" ? publishedLodKey(job) : null;
+      if (level === "0" && !lodKey) fail("This capture has no coarse scene.", 404);
+      const spzKey = lodKey ?? publishedSpzKey(job);
       const spz = spzKey != null;
       const key = spzKey ?? job.result_key ?? legacyResultKey(id);
       // `ready` is terminal and every published key was written by exactly one PUT and is never rewritten,
