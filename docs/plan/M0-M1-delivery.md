@@ -43,6 +43,18 @@ Every shipment also requires: `npm run typecheck`, `npm run lint`, `npm test` an
 | S10 | Video input (ADR-0009) | 3 | Upload of one MP4/MOV through R2 multipart, `source_kind` column. Worker extracts frames with ffmpeg and picks the sharpest per window, dropping near-duplicates, 100–200 frames. Video deleted after extraction unless the owner keeps it. Worker + API tests; one real phone-style clip processed end to end on the Mac |
 | S11 | Preview tier (ADR-0008) | 3, gated | Licence and feasibility report first. If a model passes: `previewing` stage + `preview.spz` with per-attempt keys, labelled "Preview" in the UI, refine continues after. Validated end to end only where a CUDA GPU is available; otherwise shipped behind a worker flag with protocol tests and the gap stated |
 
+## M5: release readiness (started 2026-12-06, owner asked for autonomous completion)
+
+Closes every PRD gap that software alone can close. Hardware-gated items stay in "Not in scope here".
+
+| # | Shipment | Refs | Definition of done |
+|---|---|---|---|
+| S12 | Progressive LOD | R4.3, ADR-0007 | Worker uploads a coarse `result.lod.spz` (most important splats, ≤ 50k, SH 0) beside the SPZ; API stores it per attempt and publishes it with the PLY (migration `0007`); owner and share scene routes serve it with `?lod=0`; the viewer shows the coarse scene first, then swaps in the full one with real progress. Older results without it load as before |
+| S13 | Stage reuse on retry | R3.6 | After alignment the worker uploads the sparse model as a checkpoint (migration `0008`); a retry of the same capture on the same backend downloads it and skips COLMAP. A bad or mismatched checkpoint falls back to a full run. Deleted with the capture, never shared |
+| S14 | Overlap check + EXIF on converted photos | R1.6, R1.3 | Warn-only check for consecutive photos that do not overlap; focal length, make and model carried into HEIC→JPEG conversions so COLMAP keeps its focal prior |
+| S15 | Capture metrics + production rate limit | X2, PRD §5, ADR-0010 | Owner `GET /api/metrics` (success rate, median alignment ratio, stage durations, delivered bytes) shown in the library; share routes use a Workers Rate Limiting binding when configured, the per-isolate limiter otherwise |
+| S16 | Browser tests in CI + WebXR | X3, R5.5 | Playwright runs in CI against hermetic fixtures; "View in VR" through Spark's `SparkXr`, shown only when `immersive-vr` is supported |
+
 ## Not in scope here (needs hardware or owner decision)
 
 - CUDA/Nerfstudio validation and the S11 model run: no NVIDIA GPU on this machine. Needs a Linux GPU or RunPod access.
