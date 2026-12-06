@@ -4,17 +4,19 @@
  * thresholds are calibrated on exactly this pipeline.
  */
 import { displaySize, HEADER_BYTES } from "./dimensions";
+import { jpegCaptureTime } from "./exif";
 import { dHash, fitWithin, laplacianVariance, toGrayscale } from "./metrics";
+import { extractFeatures, type PhotoFeatures } from "./overlap";
 
-export type PhotoMeasurement = { blur: number; hash: string };
+export type PhotoMeasurement = { blur: number; hash: string; features: PhotoFeatures | null; takenAt: number | null };
 
 /**
  * Decode at analysis size. When the header gives the upright size, the browser resizes during
  * decode ("high" = a proper downsampling filter), so a 48 MP photo never becomes a 190 MB bitmap.
  * Without a readable header it falls back to a full decode.
  */
-async function decodeSmall(blob: Blob): Promise<ImageBitmap> {
-  const size = displaySize(new Uint8Array(await blob.slice(0, HEADER_BYTES).arrayBuffer()));
+async function decodeSmall(blob: Blob, header: Uint8Array): Promise<ImageBitmap> {
+  const size = displaySize(header);
   if (size) {
     const target = fitWithin(size.width, size.height);
     if (target.width < size.width) {
@@ -27,9 +29,11 @@ async function decodeSmall(blob: Blob): Promise<ImageBitmap> {
 }
 
 export async function measurePhoto(blob: Blob): Promise<PhotoMeasurement> {
-  const bitmap = await decodeSmall(blob);
+  const header = new Uint8Array(await blob.slice(0, HEADER_BYTES).arrayBuffer());
+  const bitmap = await decodeSmall(blob, header);
+  let gray: Float32Array, width: number, height: number;
   try {
-    const { width, height } = fitWithin(bitmap.width, bitmap.height);
+    ({ width, height } = fitWithin(bitmap.width, bitmap.height));
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) throw new Error("2D canvas is not available.");
@@ -40,9 +44,13 @@ export async function measurePhoto(blob: Blob): Promise<PhotoMeasurement> {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(bitmap, 0, 0, width, height);
-    const gray = toGrayscale(ctx.getImageData(0, 0, width, height).data, width, height);
-    return { blur: laplacianVariance(gray, width, height), hash: dHash(gray, width, height) };
+    gray = toGrayscale(ctx.getImageData(0, 0, width, height).data, width, height);
   } finally {
     bitmap.close();
   }
+  let features: PhotoFeatures | null = null;
+  try { features = extractFeatures(gray, width, height); } catch { /* the photo is left out of the overlap check only */ }
+  let takenAt: number | null = null;
+  try { takenAt = jpegCaptureTime(header); } catch { /* no usable capture time */ }
+  return { blur: laplacianVariance(gray, width, height), hash: dHash(gray, width, height), features, takenAt };
 }

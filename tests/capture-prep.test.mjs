@@ -1,6 +1,6 @@
 // Unit tests for client-side capture prep (lib/capture-prep): blur metric, perceptual hash,
-// duplicate grouping, HEIC detection, JPEG size fallback, header size parsing, libheif decoding
-// and the worker pool (with a fake Worker).
+// duplicate grouping, HEIC detection, JPEG size fallback, header size parsing, libheif decoding,
+// the worker pool (with a fake Worker), EXIF reading/writing and the overlap-gap check.
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 let m;
 before(async () => {
   const result = await build({
-    stdin: { contents: `export * from "./lib/capture-prep/metrics.ts"; export * from "./lib/capture-prep/heic.ts"; export * from "./lib/capture-prep/heif-decode.ts"; export * from "./lib/capture-prep/dimensions.ts"; export { WorkerPool } from "./lib/capture-prep/pool.ts"; export * from "./lib/capture-prep/confirm.ts"; export * from "./lib/capture-prep/any-signal.ts"; export { MAX_IMAGE_BYTES } from "./lib/validation.ts";`, resolveDir: process.cwd(), loader: 'ts' },
+    stdin: { contents: `export * from "./lib/capture-prep/metrics.ts"; export * from "./lib/capture-prep/heic.ts"; export * from "./lib/capture-prep/heif-decode.ts"; export * from "./lib/capture-prep/dimensions.ts"; export { WorkerPool } from "./lib/capture-prep/pool.ts"; export * from "./lib/capture-prep/confirm.ts"; export * from "./lib/capture-prep/any-signal.ts"; export * from "./lib/capture-prep/exif.ts"; export * from "./lib/capture-prep/overlap.ts"; export { MAX_IMAGE_BYTES } from "./lib/validation.ts";`, resolveDir: process.cwd(), loader: 'ts' },
     bundle: true, write: false, format: 'esm', platform: 'neutral',
   });
   m = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
@@ -531,4 +531,311 @@ test('focusAfterClose: cancel returns to the opener; otherwise the heading, unle
   assert.equal(m.focusAfterClose('remove', { openerFocusable: true, focusLost: true }), 'heading');
   assert.equal(m.focusAfterClose('invalidated', { openerFocusable: true, focusLost: true }), 'heading', 'never left on <body>');
   assert.equal(m.focusAfterClose('invalidated', { openerFocusable: true, focusLost: false }), null, 'an upload button keeps its focus');
+});
+
+// ── EXIF (exif.ts) ───────────────────────────────────────────────────────────────────────
+const latin1 = s => [...Buffer.from(s, 'latin1')];
+const isoBox = (type, body) => [...be32(8 + body.length), ...latin1(type), ...body];
+const fullBox = (type, version, body) => isoBox(type, [version, 0, 0, 0, ...body]);
+const infe = (version, id, type) => fullBox('infe', version, [...(version === 2 ? be16(id) : be32(id)), ...be16(0), ...latin1(type), 0]);
+/** An iloc box with 4-byte offsets and lengths; `base` adds a 4-byte base offset, `indexSize` 4-byte extent indices (versions 1–2). */
+function iloc(version, items, { base = false, indexSize = 0 } = {}) {
+  const body = [0x44, (base ? 0x40 : 0) | indexSize, ...(version < 2 ? be16(items.length) : be32(items.length))];
+  for (const item of items) {
+    body.push(...(version < 2 ? be16(item.id) : be32(item.id)));
+    if (version > 0) body.push(...be16(item.method ?? 0));
+    body.push(...be16(item.dataRef ?? 0));
+    if (base) body.push(...be32(item.base ?? 0));
+    body.push(...be16(item.extents.length));
+    for (const [offset, length] of item.extents) body.push(...(indexSize ? be32(0) : []), ...be32(offset), ...be32(length));
+  }
+  return fullBox('iloc', version, body);
+}
+/**
+ * A HEIF file whose item 2 (type `exifType`) holds `item`, split into `parts` extents stored
+ * last-first with filler in between (so joining must follow the extent order), in `mdat`
+ * (construction method 0: file offsets) or `idat` (method 1). `patch` overrides item 2's iloc entry.
+ */
+function heifWithExif(item, { version = 0, infeVersion = 2, parts = 1, inIdat = false, base = 0, indexSize = 0, exifType = 'Exif', patch = {} } = {}) {
+  const cuts = Array.from({ length: parts + 1 }, (_, k) => Math.round(k * item.length / parts));
+  const chunks = cuts.slice(1).map((end, k) => item.subarray(cuts[k], end));
+  const data = [], at = [];
+  for (let k = parts - 1; k >= 0; k--) { data.push(0xee, 0xee, 0xee); at[k] = data.length; data.push(...chunks[k]); }
+  const meta = origin => fullBox('meta', 0, [
+    ...fullBox('hdlr', 0, [...be32(0), ...latin1('pict'), ...Array(12).fill(0), 0]),
+    ...fullBox('iinf', 0, [...be16(2), ...infe(infeVersion, 1, 'hvc1'), ...infe(infeVersion, 2, exifType)]),
+    ...iloc(version, [
+      { id: 1, extents: [[0, 1]] },
+      { id: 2, method: inIdat ? 1 : 0, base, extents: chunks.map((c, k) => [origin + at[k] - base, c.length]), ...patch },
+    ], { base: base > 0, indexSize }),
+    ...(inIdat ? isoBox('idat', data) : []),
+  ]);
+  const head = isoBox('ftyp', latin1('heic\0\0\0\0mif1heic'));
+  if (inIdat) return new Uint8Array([...head, ...meta(0)]);
+  const mdatBody = head.length + meta(0).length + 8;
+  return new Uint8Array([...head, ...meta(mdatBody), ...isoBox('mdat', data)]);
+}
+/** IFD entry builders in one byte order; `pointer` refers to another IFD of the same `tiff()` call by index. */
+const tiffTags = little => {
+  const u16 = little ? le16 : be16, u32 = little ? le32 : be32;
+  return {
+    ascii: (tag, s) => ({ tag, type: 2, count: s.length + 1, bytes: [...latin1(s), 0] }),
+    short: (tag, v) => ({ tag, type: 3, count: 1, bytes: u16(v) }),
+    long: (tag, v) => ({ tag, type: 4, count: 1, bytes: u32(v) }),
+    rational: (tag, ...values) => ({ tag, type: 5, count: values.length / 2, bytes: values.flatMap(u32) }),
+    pointer: (tag, ifd) => ({ tag, type: 4, count: 1, ifd }),
+  };
+};
+/** A TIFF structure whose IFD k holds `ifds[k]` (IFD 0 first), values over 4 bytes after the IFDs. */
+function tiff(little, ifds) {
+  const u16 = little ? le16 : be16, u32 = little ? le32 : be32;
+  const starts = [];
+  let p = 8;
+  for (const entries of ifds) { starts.push(p); p += 2 + 12 * entries.length + 4; }
+  const out = [...latin1(little ? 'II' : 'MM'), ...u16(42), ...u32(8)], data = [];
+  for (const entries of ifds) {
+    out.push(...u16(entries.length));
+    for (const e of entries) {
+      const bytes = e.ifd === undefined ? e.bytes : u32(starts[e.ifd]);
+      out.push(...u16(e.tag), ...u16(e.type), ...u32(e.count));
+      if (bytes.length <= 4) out.push(...bytes, ...Array(4 - bytes.length).fill(0));
+      else { out.push(...u32(p + data.length)); data.push(...bytes, ...(bytes.length & 1 ? [0] : [])); }
+    }
+    out.push(...u32(0));
+  }
+  return new Uint8Array([...out, ...data]);
+}
+/** A phone-like EXIF TIFF: camera fields, an orientation, and a GPS IFD with distinctive values. */
+function cameraTiff(little) {
+  const t = tiffTags(little);
+  return tiff(little, [
+    [t.ascii(0x010f, 'Apple'), t.ascii(0x0110, 'iPhone 15 Pro'), t.short(0x0112, 6), t.pointer(0x8769, 1), t.pointer(0x8825, 2)],
+    [t.ascii(0x9003, '2026:03:14 15:09:26'), t.rational(0x920a, 6765, 1000), t.ascii(0x9291, '5'), t.short(0xa405, 24)],
+    [t.ascii(0x0001, 'N'), t.rational(0x0002, 0x12345678, 1, 0x23456789, 1, 0x3456789a, 100)],
+  ]);
+}
+const CAMERA = { make: 'Apple', model: 'iPhone 15 Pro', dateTimeOriginal: '2026:03:14 15:09:26', subSecTimeOriginal: '5', focalLength: { numerator: 6765, denominator: 1000 }, focalLength35mm: 24 };
+const exifItem = tiffBytes => new Uint8Array([...be32(6), ...latin1('Exif\0\0'), ...tiffBytes]);
+const sofSos = (width, height) => [0xff, 0xc0, ...be16(11), 8, ...be16(height), ...be16(width), 1, 1, 0x11, 0, 0xff, 0xda, ...be16(2)];
+const APP0 = [0xff, 0xe0, ...be16(16), ...latin1('JFIF\0'), 1, 1, 0, 0, 1, 0, 1, 0, 0];
+
+test('heifExifRanges finds the Exif item via iinf/iloc: iloc versions 0–2, infe 2–3, base offsets, idat, several extents', () => {
+  const tiffBytes = cameraTiff(false), item = exifItem(tiffBytes);
+  for (const options of [
+    {}, { version: 1 }, { version: 2, infeVersion: 3 }, { version: 1, base: 5, indexSize: 4 }, { parts: 3 },
+    { version: 1, inIdat: true, parts: 2 }, { version: 2, inIdat: true, base: 2 },
+  ]) {
+    const file = heifWithExif(item, options), label = JSON.stringify(options);
+    const ranges = m.heifExifRanges(file);
+    assert.equal(ranges?.length, options.parts ?? 1, label);
+    assert.deepEqual(m.joinRanges(file, ranges), item, label);
+    assert.deepEqual(m.tiffFromExifItem(m.joinRanges(file, ranges)), tiffBytes, label);
+  }
+  // The worker reads only the header; ranges are checked against the whole file's size.
+  const file = heifWithExif(item);
+  assert.deepEqual(m.heifExifRanges(file.subarray(0, file.length - item.length - 3), file.length), m.heifExifRanges(file));
+  assert.equal(m.joinRanges(file.subarray(0, 40), m.heifExifRanges(file)), null, 'bytes not in hand');
+});
+
+test('heifExifRanges returns null without an Exif item or when its bytes cannot be located safely', () => {
+  const item = exifItem(cameraTiff(false));
+  assert.equal(m.heifExifRanges(heifWithExif(item, { exifType: 'mime' })), null, 'no Exif item');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { infeVersion: 1 })), null, 'infe without item types');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { version: 3 })), null, 'unknown iloc version');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { version: 1, patch: { method: 2 } })), null, 'item-based construction');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { version: 1, patch: { method: 1 } })), null, 'idat construction without idat');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { patch: { dataRef: 1 } })), null, 'data in another file');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { patch: { extents: [] } })), null, 'no extents');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { patch: { extents: [[0, 0]] } })), null, 'zero-length extent');
+  assert.equal(m.heifExifRanges(heifWithExif(item, { patch: { extents: [[0, m.MAX_EXIF_ITEM_BYTES + 1]] } }), 1e9), null, 'too large');
+  const file = heifWithExif(item);
+  assert.equal(m.heifExifRanges(file, file.length - 1), null, 'extent past the end of the file');
+  assert.equal(m.heifExifRanges(file.subarray(0, 80)), null, 'meta box cut off');
+  const noise = Uint8Array.from({ length: 4096 }, (_, i) => (i * 2654435761) >>> 24);
+  assert.equal(m.heifExifRanges(noise), null);
+  assert.equal(m.heifExifRanges(new Uint8Array(0)), null);
+  assert.equal(m.tiffFromExifItem(Uint8Array.of(0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8)), null, 'not TIFF');
+  assert.equal(m.tiffFromExifItem(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0x4d, 0x4d)), null, 'offset past the end');
+});
+
+test('the HEIC fixture: its Exif item has no camera fields, so the APP1 carries Orientation = 1 only', () => {
+  const heic = new Uint8Array(readFileSync('tests/fixtures/rotated-90cw.heic'));
+  const ranges = m.heifExifRanges(heic);
+  assert.deepEqual(ranges, [{ offset: 758, length: 30 }]);
+  const info = m.readCameraExif(m.tiffFromExifItem(m.joinRanges(heic, ranges)));
+  assert.deepEqual(info, {});
+  assert.equal(Buffer.from(m.exifApp1(info)).toString('hex'), 'ffe100224578696600004d4d002a00000008000101120003000000010001000000000000');
+});
+
+test('readCameraExif reads IFD0 and the Exif IFD in both byte orders; the APP1 written from it has no location', () => {
+  for (const little of [false, true]) assert.deepEqual(m.readCameraExif(cameraTiff(little)), CAMERA, little ? 'II' : 'MM');
+  const app1 = m.exifApp1(m.readCameraExif(cameraTiff(true))), bytes = Buffer.from(app1);
+  assert.equal(bytes.readUInt16BE(0), 0xffe1);
+  assert.equal(bytes.readUInt16BE(2), app1.length - 2, 'segment length');
+  assert.ok(!bytes.includes(Buffer.from([0x88, 0x25])), 'no GPS IFD pointer');
+  for (const value of [0x12345678, 0x23456789, 0x3456789a]) assert.ok(!bytes.includes(Buffer.from(be32(value))), 'no GPS value');
+  // Written into a JPEG: the same fields read back, upright, with the capture time.
+  const jpg = Uint8Array.of(0xff, 0xd8, ...app1, ...sofSos(64, 48));
+  assert.deepEqual(m.readCameraExif(m.jpegExifTiff(jpg)), CAMERA);
+  assert.deepEqual(m.jpegInfo(jpg), { width: 64, height: 48, orientation: 1 });
+  assert.equal(m.jpegCaptureTime(jpg), Date.UTC(2026, 2, 14, 15, 9, 26) + 500);
+});
+
+test('readCameraExif drops invalid values and out-of-range pointers; non-TIFF is null', () => {
+  const t = tiffTags(false);
+  const bad = tiff(false, [
+    [t.ascii(0x010f, '   '), t.ascii(0x0110, 'X\x01Y' + 'z'.repeat(100)), t.pointer(0x8769, 1)],
+    [t.ascii(0x9003, '2026:02:30 10:00:00'), t.rational(0x920a, 50, 0), t.ascii(0x9291, '12'), t.ascii(0xa405, '24')],
+  ]);
+  assert.deepEqual(m.readCameraExif(bad), { model: 'XY' + 'z'.repeat(62) }, 'blank make, control character, long model, bad date, zero denominator, wrong type');
+  assert.deepEqual(m.readCameraExif(tiff(false, [[t.ascii(0x010f, 'Canon'), t.long(0x8769, 0xfffff)]])), { make: 'Canon' }, 'Exif IFD pointer out of range');
+  const badSubSec = tiff(false, [[t.pointer(0x8769, 1)], [t.ascii(0x9003, '2026:03:14 15:09:26'), t.ascii(0x9291, '5a'), t.rational(0x920a, 200_000, 1)]]);
+  assert.deepEqual(m.readCameraExif(badSubSec), { dateTimeOriginal: '2026:03:14 15:09:26' }, 'sub-seconds not digits; focal length out of range');
+  assert.equal(m.readCameraExif(new Uint8Array(16)), null);
+});
+
+test('exifDateTimeMs: camera wall clock read as UTC, sub-seconds, impossible times rejected', () => {
+  const t = Date.UTC(2026, 2, 14, 15, 9, 26);
+  assert.equal(m.exifDateTimeMs('2026:03:14 15:09:26'), t);
+  assert.equal(m.exifDateTimeMs('2026:03:14 15:09:26', '5'), t + 500);
+  assert.equal(m.exifDateTimeMs('2026:03:14 15:09:26', '25'), t + 250);
+  assert.equal(m.exifDateTimeMs('2026:03:14 15:09:26', 'ab'), t, 'bad sub-seconds ignored');
+  assert.equal(m.exifDateTimeMs('2024:02:29 00:00:00'), Date.UTC(2024, 1, 29), 'leap day');
+  for (const bad of ['2026:02:29 00:00:00', '2026:02:31 00:00:00', '2026:13:01 00:00:00', '2026:03:14 24:00:00', '1899:12:31 23:59:59', '0000:00:00 00:00:00', '    :  :     :  :  ', '2026-03-14 15:09:26', '2026:03:14 15:09:26 ']) {
+    assert.equal(m.exifDateTimeMs(bad), null, bad);
+  }
+});
+
+test('jpegCaptureTime: DateTimeOriginal from the header in either byte order; null without one', () => {
+  const withTime = Uint8Array.of(0xff, 0xd8, ...APP0, ...m.exifApp1({ dateTimeOriginal: '2025:12:31 23:59:59' }), ...sofSos(8, 8));
+  assert.equal(m.jpegCaptureTime(withTime), Date.UTC(2025, 11, 31, 23, 59, 59));
+  const t = tiffTags(true);
+  const payload = exifItem(tiff(true, [[t.pointer(0x8769, 1)], [t.ascii(0x9003, '2025:01:02 03:04:05')]])).subarray(4);
+  assert.equal(m.jpegCaptureTime(Uint8Array.of(0xff, 0xd8, 0xff, 0xe1, ...be16(payload.length + 2), ...payload, ...sofSos(8, 8))), Date.UTC(2025, 0, 2, 3, 4, 5), 'little-endian');
+  assert.equal(m.jpegCaptureTime(Uint8Array.of(0xff, 0xd8, ...m.exifApp1({ make: 'Apple' }), ...sofSos(8, 8))), null, 'no DateTimeOriginal');
+  assert.equal(m.jpegCaptureTime(jpeg(64, 48, { orientation: 6 })), null);
+  assert.equal(m.jpegCaptureTime(new Uint8Array(readFileSync('tests/fixtures/rotated-exif6.jpg'))), null, 'fixture without a capture time');
+  assert.equal(m.jpegCaptureTime(Uint8Array.of(0xff, 0xd8, ...sofSos(8, 8), ...m.exifApp1({ dateTimeOriginal: '2025:12:31 23:59:59' }))), null, 'after the scan starts');
+  assert.equal(m.jpegCaptureTime(png(8, 8)), null);
+});
+
+test('exifInsertionPoint: after SOI and JFIF APP0; null when Exif is already there or the start is unreadable', () => {
+  const dqt = [0xff, 0xdb, ...be16(4), 0, 0];
+  const icc = [0xff, 0xe2, ...be16(6), 1, 2, 3, 4];
+  const xmp = [0xff, 0xe1, ...be16(8), ...latin1('http\0\0')];
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...dqt)), 2);
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...APP0, ...dqt)), 20);
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...APP0, ...icc, ...dqt)), 20, 'before other APPn segments');
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...APP0, ...xmp, ...dqt)), 20, 'an XMP APP1 is not Exif');
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...APP0, ...m.exifApp1({}), ...dqt)), null, 'already has Exif');
+  assert.equal(m.exifInsertionPoint(new Uint8Array(readFileSync('tests/fixtures/rotated-exif6.jpg'))), null, 'real JPEG with Exif');
+  assert.equal(m.exifInsertionPoint(Uint8Array.of(0xff, 0xd8, ...APP0)), null, 'head ends inside the metadata');
+  assert.equal(m.exifInsertionPoint(png(1, 1)), null);
+  // Inserting the segment gives a JPEG whose readers see the fields, once.
+  const encoded = Uint8Array.of(0xff, 0xd8, ...APP0, ...dqt, ...sofSos(64, 48));
+  const at = m.exifInsertionPoint(encoded), app1 = m.exifApp1({ make: 'Apple', dateTimeOriginal: '2026:03:14 15:09:26' });
+  const out = Uint8Array.of(...encoded.subarray(0, at), ...app1, ...encoded.subarray(at));
+  assert.deepEqual(m.readCameraExif(m.jpegExifTiff(out)), { make: 'Apple', dateTimeOriginal: '2026:03:14 15:09:26' });
+  assert.deepEqual(m.jpegInfo(out), { width: 64, height: 48, orientation: 1 });
+  assert.equal(m.exifInsertionPoint(out), null, 'not added twice');
+});
+
+test('exifApp1 writes only valid fields, cleaned; Orientation is always 1', () => {
+  const app1 = m.exifApp1({ make: 'Ca\nnon ', model: '', focalLength: { numerator: 0, denominator: 1 }, focalLength35mm: 70000, dateTimeOriginal: 'yesterday', subSecTimeOriginal: '1' });
+  const jpg = Uint8Array.of(0xff, 0xd8, ...app1, ...sofSos(8, 8));
+  assert.deepEqual(m.readCameraExif(m.jpegExifTiff(jpg)), { make: 'Canon' });
+  assert.equal(m.jpegInfo(jpg).orientation, 1);
+  assert.deepEqual(m.readCameraExif(m.jpegExifTiff(Uint8Array.of(0xff, 0xd8, ...m.exifApp1({ model: 'M'.repeat(80) }), ...sofSos(8, 8)))), { model: 'M'.repeat(64) });
+});
+
+// ── overlap-gap check (overlap.ts) ───────────────────────────────────────────────────────
+function crop(gray, width, x0, y0, w, h) {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) out.set(gray.subarray((y0 + y) * width + x0, (y0 + y) * width + x0 + w), y * w);
+  return out;
+}
+
+test('overlap features: shifted views of one scene support each other; another scene or a blank does not', () => {
+  const W = 512, H = 384, wide = scene(640, 480, 11);
+  const a = m.extractFeatures(crop(wide, 640, 0, 0, W, H), W, H);
+  const b = m.extractFeatures(crop(wide, 640, 96, 64, W, H), W, H);
+  const other = m.extractFeatures(scene(W, H, 12), W, H);
+  assert.ok(a.xs.length >= 200, `features ${a.xs.length}`);
+  assert.equal(a.desc.length, a.xs.length * m.DESCRIPTOR_WORDS);
+  assert.ok(a.xs.every(x => x >= 0 && x <= 1) && a.ys.every(y => y >= 0 && y <= H / W), 'normalised by the long side');
+  assert.deepEqual(m.extractFeatures(crop(wide, 640, 0, 0, W, H), W, H), a, 'deterministic');
+  assert.ok(m.putativeMatches(a, b).length <= m.MAX_MATCHES);
+  assert.equal(m.overlapSupport(a, a), m.SUPPORT_CAP);
+  assert.equal(m.overlapSupport(a, b), m.SUPPORT_CAP);
+  assert.ok(m.overlapSupport(a, other) <= m.GAP_SUPPORT_MAX, `unrelated support ${m.overlapSupport(a, other)}`);
+  const blank = m.extractFeatures(new Float32Array(W * H).fill(128), W, H);
+  assert.equal(blank.xs.length, 0);
+  assert.equal(m.overlapSupport(a, blank), 0);
+  assert.equal(m.overlapSupport(blank, blank), 0);
+});
+
+test('similaritySupport counts matches agreeing with one shift/zoom/small roll, capped', () => {
+  const r = rng(5), points = Array.from({ length: 12 }, () => [0.1 + r() * 0.6, 0.1 + r() * 0.5]);
+  const features = list => ({ xs: Float32Array.from(list, p => p[0]), ys: Float32Array.from(list, p => p[1]), desc: new Int32Array(list.length * m.DESCRIPTOR_WORDS) });
+  const pairs = n => Array.from({ length: n }, (_, i) => [i, i]);
+  const moved = (f, n = points.length) => [features(points.slice(0, n)), features(points.slice(0, n).map(f))];
+  const similarity = (s, angle, dx, dy) => ([x, y]) => [s * (Math.cos(angle) * x - Math.sin(angle) * y) + dx, s * (Math.sin(angle) * x + Math.cos(angle) * y) + dy];
+  assert.equal(m.similaritySupport(...moved(similarity(1, 0, 0.1, -0.05)), pairs(12)), m.SUPPORT_CAP, 'shift');
+  assert.equal(m.similaritySupport(...moved(similarity(1.2, 0.1, 0.02, 0.03)), pairs(12)), m.SUPPORT_CAP, 'zoom and slight roll');
+  assert.equal(m.similaritySupport(...moved(similarity(1, 0, 0.1, 0), 5), pairs(5)), 3, 'two matches define it; three more agree');
+  assert.equal(m.similaritySupport(...moved(similarity(1, 0.5, 0, 0)), pairs(12)), 0, 'roll too large');
+  assert.equal(m.similaritySupport(...moved(similarity(2, 0, 0, 0)), pairs(12)), 0, 'zoom too large');
+  const a = features(points), unrelated = features(Array.from({ length: 12 }, () => [r(), r() * 0.75]));
+  assert.ok(m.similaritySupport(a, unrelated, pairs(12)) <= 1);
+  assert.equal(m.similaritySupport(a, a, []), 0);
+  assert.equal(m.similaritySupport(a, a, pairs(2)), 0);
+});
+
+test('isGap: very weak support, or weak support after a long pause', () => {
+  assert.equal(m.isGap(0, 1), true);
+  assert.equal(m.isGap(m.GAP_SUPPORT_MAX, 1), true);
+  assert.equal(m.isGap(m.GAP_SUPPORT_MAX + 1, 1), false);
+  assert.equal(m.isGap(m.GAP_WEAK_SUPPORT_MAX, m.GAP_TIME_RATIO), true);
+  assert.equal(m.isGap(m.GAP_WEAK_SUPPORT_MAX, m.GAP_TIME_RATIO - 0.01), false);
+  assert.equal(m.isGap(m.SUPPORT_CAP, 1000), false);
+});
+
+test('planGapCheck orders by capture time: EXIF only when every photo has it, ties keep the selection order', () => {
+  const s = 1000;
+  assert.deepEqual(m.planGapCheck([]), { status: 'too-few' });
+  assert.deepEqual(m.planGapCheck([{ takenAt: s, lastModified: s }]), { status: 'too-few' });
+  // EXIF for every photo: it decides and file times are ignored. Intervals 10, 10, 50 s; typical 10 s.
+  assert.deepEqual(m.planGapCheck([{ takenAt: 30 * s, lastModified: 4 }, { takenAt: 10 * s, lastModified: 3 }, { takenAt: 20 * s, lastModified: 2 }, { takenAt: 80 * s, lastModified: 1 }]),
+    { status: 'ready', order: [1, 2, 0, 3], timeRatios: [1, 1, 5] });
+  // One photo without EXIF: file times for all, never mixed. The typical interval is at least 2 s.
+  assert.deepEqual(m.planGapCheck([{ takenAt: 1, lastModified: 3 * s }, { takenAt: null, lastModified: s }, { takenAt: 2, lastModified: 2 * s }]),
+    { status: 'ready', order: [1, 2, 0], timeRatios: [0.5, 0.5] });
+  assert.deepEqual(m.planGapCheck([{ takenAt: NaN, lastModified: 2 * s }, { takenAt: 5, lastModified: s }]), { status: 'ready', order: [1, 0], timeRatios: [0.5] }, 'NaN is not a time');
+  assert.deepEqual(m.planGapCheck([{ takenAt: null, lastModified: 5 * s }, { takenAt: null, lastModified: 5 * s }, { takenAt: null, lastModified: 0 }]),
+    { status: 'ready', order: [2, 0, 1], timeRatios: [2, 0] }, 'equal times keep the selection order');
+});
+
+test('planGapCheck skips when times give no shooting order (identical, or stamped by a copy)', () => {
+  const at = times => times.map(t => ({ takenAt: null, lastModified: t }));
+  assert.deepEqual(m.planGapCheck(at([7, 7, 7, 7])), { status: 'skipped' });
+  assert.deepEqual(m.planGapCheck(at([0, 3, 7, 9, 12, 20])), { status: 'skipped' }, 'copied: milliseconds apart');
+  assert.equal(m.planGapCheck(at([0, m.MIN_MEDIAN_INTERVAL_MS])).status, 'ready');
+  assert.deepEqual(m.planGapCheck([{ takenAt: 9, lastModified: 0 }, { takenAt: 9, lastModified: 60_000 }]), { status: 'skipped' }, 'equal EXIF times are not overridden by file times');
+});
+
+test('gapPairs maps weak neighbours back to input indices, earlier photo first', () => {
+  const plan = { status: 'ready', order: [2, 0, 1, 3], timeRatios: [1, 8, 1] };
+  assert.deepEqual(m.gapPairs(plan, [m.SUPPORT_CAP, 5, 1]), [[0, 1], [1, 3]]);
+  assert.deepEqual(m.gapPairs(plan, [m.SUPPORT_CAP, m.SUPPORT_CAP, m.SUPPORT_CAP]), []);
+});
+
+test('gap check end to end: a walk past a scene with one jump is flagged at the jump only', () => {
+  const W = 320, H = 240, wide = scene(1600, H, 21), xs = [0, 60, 120, 180, 1100, 1160, 1220];
+  const features = xs.map(x => m.extractFeatures(crop(wide, 1600, x, 0, W, H), W, H));
+  // Selected out of order; one photo every 2 s by file time.
+  const selection = [3, 0, 6, 1, 5, 2, 4];
+  const plan = m.planGapCheck(selection.map(k => ({ takenAt: null, lastModified: 1_700_000_000_000 + k * 2000 })));
+  assert.deepEqual(plan.order.map(i => selection[i]), [0, 1, 2, 3, 4, 5, 6]);
+  const supports = plan.order.slice(1).map((later, k) => m.overlapSupport(features[selection[plan.order[k]]], features[selection[later]]));
+  assert.deepEqual(m.gapPairs(plan, supports).map(pair => pair.map(i => selection[i])), [[3, 4]], `supports ${supports}`);
 });

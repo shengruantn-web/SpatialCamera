@@ -7,7 +7,7 @@ A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the 
 - JPG/PNG validation, previews, duplicate selection filtering, and upload progress. Photos upload four at a time, and a failed photo is retried on network errors and 5xx before the upload stops.
 - HEIC/HEIF photos (the iPhone default) are converted to JPEG in the browser before upload. See "Capture preparation" below.
 - Phone camera capture (S9): on touch devices, **Take photos** opens a full-screen guided camera (shot counter against the 12 minimum and a 40+ goal, a faded ghost of the last photo for overlap, undo), and **Camera app** opens the system camera; every photo joins the same selection. See "Camera capture" below.
-- Warn-only checks before upload: blurry or low-detail photos, near-duplicates, and fewer than 30 usable photos.
+- Warn-only checks before upload: blurry or low-detail photos, near-duplicates, possible gaps between neighbouring photos, and fewer than 30 usable photos.
 - Persistent capture manifests in D1, image/result storage in R2, and owner-scoped APIs.
 - Resumable uploads: reselect the original files from an incomplete capture.
 - One phone video (MP4/MOV, up to 1 GB) instead of photos (S10). The GPU worker picks 100–200 sharp, distinct frames from it. See "Video captures" below.
@@ -32,12 +32,13 @@ Photos are prepared in the browser, in Web Workers, as soon as they are added. T
   - Photos over 50 MP are refused from the file header before decoding, with a message giving their size. A conversion that hangs is stopped after 60 s, and the user can cancel the remaining conversions.
   - A photo that would exceed 20 MB is re-encoded at lower quality, then a smaller size.
   - Each file shows its status. A file that fails shows the reason and what to do; the other files continue.
-  - EXIF metadata is not copied into the converted JPEG.
+  - Camera EXIF is carried into the converted JPEG: make, model, focal length (and its 35 mm equivalent) and capture time, with Orientation = 1 because the pixels are already upright. COLMAP uses the focal length as its starting guess. **Location (GPS) is never carried**, for privacy, and neither are other tags.
 - **Checks** only warn; they never block an upload.
   - Blur uses the variance of the Laplacian on a 512 px grayscale copy.
   - Near-duplicates use a 64-bit difference hash; every photo in a group is within Hamming distance 6 of every other (no chaining).
   - Count guidance appears when fewer than 30 usable photos remain.
   - The low-detail or blurry photos, or the extra copies, can be removed in bulk after a confirmation that lists them.
+  - Overlap gaps: the photos are put in shooting order (EXIF capture time, or file time), and each one is compared with the next by matching corner features. A pair that shares almost nothing (or little, after a long pause) is named as a possible gap, with advice to take a few photos in between. There is no remove action. If the times cannot give a shooting order (missing, or all the same after copying), the check is skipped and the panel says so.
 - Thresholds and how they were calibrated are in [docs/specs/capture-pipeline.md §8](docs/specs/capture-pipeline.md).
 - The code is in `lib/capture-prep/`, `components/useCapturePrep.ts` and `components/PrepWarnings.tsx`.
 

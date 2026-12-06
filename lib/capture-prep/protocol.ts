@@ -1,4 +1,6 @@
 /** Messages between the Studio page and the capture-prep Web Workers. */
+import type { PhotoFeatures } from "./overlap";
+
 export type JobRequest = { id: number; file: File };
 
 /**
@@ -10,7 +12,11 @@ export type FailureReason = "failed" | "load" | "crash" | "timeout" | "cancelled
 export type ReadyMessage = { id: 0; type: "ready" };
 
 export type AnalysisMessage =
-  | { id: number; type: "done"; blur: number; hash: string }
+  /**
+   * `features`: overlap-check features (overlap.ts; null if extraction failed, the other checks
+   * still count). `takenAt`: EXIF capture time as UTC-labelled epoch ms (camera wall clock), or null.
+   */
+  | { id: number; type: "done"; blur: number; hash: string; features: PhotoFeatures | null; takenAt: number | null }
   | { id: number; type: "error"; message: string; reason?: FailureReason };
 
 export type ConversionStage = "loading-decoder" | "decoding" | "encoding";
