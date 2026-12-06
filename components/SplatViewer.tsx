@@ -153,7 +153,8 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored, onXr }: EngineE
     rig.rotation.set(0, vrStartYaw(camera.position, orbit.target), 0);
     sparkXr.controllers = { moveDirection: true, moveSpeed: vrMoveSpeed(camera.position.distanceTo(orbit.target)) };
     sparkXr.lastControllersUpdate = 0; // no time step carried over from an earlier session
-    if (leave) endSession(); else onXr("entered");
+    // A context lost while the request was pending cannot present: end the session rather than announce it.
+    if (leave || lost) endSession(); else onXr("entered");
   };
   const sessionEnd = () => {
     // three restarts its window loop on sessionend; the desktop view renders on demand instead.
@@ -184,21 +185,23 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored, onXr }: EngineE
     } catch (error) { console.warn("VR is unavailable.", error); onXr("unsupported"); }
   });
   /**
-   * Starts a VR session; call it straight from the click, since browsers grant one only to a user gesture. True once
-   * the session presents; false if it never did (refused, failed, or the engine went away meanwhile). Spark catches
-   * and logs every failure itself, so a missing sessionstart is the only sign.
+   * Starts a VR session; call it straight from the click, since browsers grant one only to a user gesture. "entered"
+   * once the session presents; "cancelled" if exit() came first (a scene change, say), so a refusal after that is
+   * not reported; "failed" if it never presented otherwise (refused, failed, or the engine went away meanwhile).
+   * Spark catches and logs every failure itself, so a missing sessionstart is the only sign.
    */
-  async function enterXr(): Promise<boolean> {
-    if (!sparkXr || disposed || lost || entering || presenting || sparkXr.session) return false;
+  async function enterXr(): Promise<"entered" | "cancelled" | "failed"> {
+    if (!sparkXr || disposed || lost || entering || presenting || sparkXr.session) return "failed";
     entering = true; leave = false;
     const before = starts;
     // three expects the loop before the session starts; it switches the loop to the headset's frames itself.
     renderer.setAnimationLoop(xrFrame);
     try { await sparkXr.toggleXr(); } finally { entering = false; }
-    if (starts !== before && !disposed) return true;
+    const cancelled = leave;
+    if (starts !== before && !disposed && !cancelled && !lost) return "entered";
     // Leave no session that was granted after all (say, to an engine disposed meanwhile) and no idle loop behind.
     endSession(); renderer.setAnimationLoop(null);
-    return false;
+    return cancelled || disposed ? "cancelled" : "failed";
   }
   /** Replaces the displayed mesh, disposing the previous one (its GPU textures and worker buffers). */
   function show(mesh: SplatMesh | null) {
@@ -450,7 +453,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     if (xr.phase === "presenting") { control.exit(); return; }
     dispatchXr({ type: "enter" });
     // Called inside the click: the browser grants a VR session only to a user gesture.
-    void control.enter().then(entered => { if (!entered && xrControl.current === control) dispatchXr({ type: "failed" }); });
+    void control.enter().then(result => { if (result === "failed" && xrControl.current === control) dispatchXr({ type: "failed" }); });
   };
   return <div className="viewer" ref={frame}>
     <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
