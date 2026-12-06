@@ -15,3 +15,8 @@
 .stat-verdict.insufficient_data,.stat-verdict.no_target{color:var(--muted)}
 .stats-note{font-size:10px;line-height:1.7;color:var(--muted);margin-top:10px;max-width:640px}
 @media(max-width:720px){.stats-table th,.stats-table td{padding-right:8px}.stats-table{font-size:10.5px}}
+.stats-definitions{margin-top:10px;font-size:10px;line-height:1.7;color:var(--muted);max-width:640px}
+.stats-definitions summary{cursor:pointer;color:inherit}
+.stats-definitions dl{margin-top:6px}
+.stats-definitions dt{font-weight:550;margin-top:6px}
+.stats-definitions dd{margin:0}

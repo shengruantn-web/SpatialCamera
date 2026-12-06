@@ -57,19 +57,27 @@ export default function CaptureStats({ captures }: { captures: Capture[] }) {
         <thead><tr><th scope="col">Measure</th><th scope="col">Yours</th><th scope="col">Target</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr>
-            <th scope="row" title={rate.definition}>Success rate</th>
+            <th scope="row">Success rate</th>
             <td>{rate.value == null ? "—" : formatPercent(rate.value)}<small>{rate.ready} of {rate.samples} finished</small></td>
             <td>{rate.target.label}</td>
             <td><Verdict verdict={rate.verdict} samples={rate.samples} min={min} /></td>
           </tr>
           {rows.map(({ label, metric, format, showP90 }) => <tr key={label}>
-            <th scope="row" title={metric.definition}>{label}</th>
+            <th scope="row">{label}</th>
             <td>{metric.median == null ? "—" : `${format(metric.median)} median`}<small>{metric.samples ? `${showP90 && metric.p90 != null ? `p90 ${format(metric.p90)} · ` : ""}${metric.samples} ${metric.samples === 1 ? "capture" : "captures"}` : "No data yet"}</small></td>
             <td>{metric.target ? `${metric.target.label} median` : "—"}</td>
             <td><Verdict verdict={metric.verdict} samples={metric.samples} min={min} /></td>
           </tr>)}
         </tbody>
       </table></div>
+      <details className="stats-definitions">
+        <summary>How these are measured</summary>
+        <dl>
+          <dt>Success rate</dt><dd>{rate.definition}</dd>
+          {rows.map(({ label, metric }) => <div key={label}><dt>{label}</dt><dd>{metric.definition}</dd></div>)}
+        </dl>
+      </details>
+      {error && <p className="stats-note" role="status">Could not refresh: {error} Showing the last figures loaded.</p>}
       <p className="stats-note">From your {data.truncated ? `latest ${data.captures}` : data.captures} captures. Success rate counts only finished captures. Times are for each capture’s latest attempt; the 20-minute target assumes a 24 GB GPU. Time to a first preview is not measured yet.</p>
     </>;
   }
