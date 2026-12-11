@@ -1,8 +1,10 @@
 // Revokes a share link from the command line, for a takedown request (S19, spec §7.9):
 //
-//   npm run takedown -- <share URL or token>                    the local dev database (.wrangler/state)
-//   npm run takedown -- <share URL or token> --remote           production D1, through the Cloudflare API
-//   npm run takedown -- <share URL or token> --remote --database <name>
+//   npm run takedown -- <share URL or token>                              the local dev database (.wrangler/state)
+//   npm run takedown -- <share URL or token> --remote --database <name>   production D1, through the Cloudflare API
+//
+// `--remote` always needs `--database`: production's name is the one the host gave it (docs/DEPLOY.md), never
+// the placeholder `site-creator-d1` that vite.config.ts gives the dev server.
 //
 // It hashes the token as worker/share.ts does, sets `revoked_at` through `wrangler d1 execute`, and prints
 // what it changed. The link and its embed return 404 on their next request; nothing is deleted, so the
@@ -81,8 +83,8 @@ function wrangler(args) {
   return JSON.parse(run.stdout);
 }
 
-/** Runs the takedown against the local dev database or, with `remote`, the named production database. */
-export function takedown(input, { remote = false, database = LOCAL_DATABASE.database_name, persistTo = join(ROOT, ".wrangler", "state"), now = Date.now(), log = console.log } = {}) {
+/** Runs the takedown against the local dev database or, with `remote`, the production database named `database`. */
+export function takedown(input, { remote = false, database, persistTo = join(ROOT, ".wrangler", "state"), now = Date.now(), log = console.log } = {}) {
   const token = shareToken(input), hash = tokenHash(token);
   const label = remote ? `remote database ${database}` : "the local dev database";
   log(`Token hash: ${hash}\nDatabase:   ${remote ? label : `${label} (${persistTo})`}`);
@@ -96,23 +98,29 @@ export function takedown(input, { remote = false, database = LOCAL_DATABASE.data
   }
 }
 
-const USAGE = "Usage: npm run takedown -- <share URL or token> [--remote [--database <name>]]";
+const USAGE = "Usage: npm run takedown -- <share URL or token> [--remote --database <name>]";
+
+/** `{ input, remote, database }` or `{ help }` from the command line; throws on a usage error. */
+export function parseCommand(args) {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { remote: { type: "boolean" }, database: { type: "string" }, help: { type: "boolean", short: "h" } } });
+  if (values.help) return { help: true };
+  if (positionals.length !== 1) throw new Error("Give exactly one share URL or token.");
+  if (values.remote && !values.database) throw new Error("--remote needs --database <name>, the production D1 database's name (docs/DEPLOY.md).");
+  if (values.database && !values.remote) throw new Error("--database needs --remote.");
+  return { input: positionals[0], remote: Boolean(values.remote), database: values.database };
+}
 
 function main() {
-  let parsed;
-  try {
-    parsed = parseArgs({ allowPositionals: true, options: { remote: { type: "boolean" }, database: { type: "string" }, help: { type: "boolean", short: "h" } } });
-  } catch (error) {
+  let command;
+  try { command = parseCommand(process.argv.slice(2)); } catch (error) {
     console.error(`${error.message}\n${USAGE}`);
     return 2;
   }
-  const { values, positionals } = parsed;
-  if (values.help) { console.log(USAGE); return 0; }
-  if (positionals.length !== 1 || (values.database && !values.remote)) { console.error(USAGE); return 2; }
+  if (command.help) { console.log(USAGE); return 0; }
   try {
-    const result = takedown(positionals[0], { remote: values.remote, database: values.database });
+    const result = takedown(command.input, { remote: command.remote, database: command.database });
     console.log(result.message);
-    if (result.outcome === "not-found" && !values.remote) console.log("Add --remote to revoke it in production.");
+    if (result.outcome === "not-found" && !command.remote) console.log("Add --remote --database <name> to revoke it in production.");
     return result.outcome === "not-found" ? 1 : 0;
   } catch (error) {
     console.error(error.message);

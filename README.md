@@ -85,9 +85,7 @@ Open **Share** under a finished capture to create a read-only link (ADR-0010, sp
 
 Deploy notes for sharing:
 
-- The hosting gateway must let anonymous requests reach these paths **only**: `/s/*`, `/privacy`, `/terms`, `/third-party-notices.txt`, `/_next/static/*` (the scripts and styles the share and legal pages load) and `/favicon.svg`. `/api/*` and the owner pages, `/` included, stay behind sign-in.
-- The gateway must strip or overwrite `oai-authenticated-user-email` on every request, anonymous `/s/*` requests included, so no visitor can send their own.
-- The gateway must forward the real client IP as `CF-Connecting-IP`. If it sends its own address, all visitors share one rate-limit budget.
+- The hosting gateway must open the share and legal pages to anonymous visitors and nothing else, strip `oai-authenticated-user-email` from every request, and forward the client IP as `CF-Connecting-IP`. The exact rules and how to check them are in [docs/DEPLOY.md](docs/DEPLOY.md) step 8.
 - `vite.config.ts` declares a [Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) binding, `SHARE_LIMITER` (120 requests per 60 s per client IP), and the build writes it into `dist/server/wrangler.json`. Its counts are shared across isolates in each Cloudflare location. `namespace_id` must be a positive integer that no other limiter in the account uses; change `1001` if it clashes. To set it by hand in a `wrangler.toml` instead:
 
   ```toml
@@ -116,7 +114,7 @@ It also shows how long the aligning and training stages take (no target). A figu
 
 - `/privacy` and `/terms` (S19) describe what the code does: what is stored, which outside services a page loads, how long data stays and how share links work. Facts only the operator knows, such as the legal entity, contact email, jurisdiction, retention period and minimum age, are highlighted `[OWNER: …]` placeholders. Fill every one in before launch. The pages need no sign-in; the Studio and both pages link them in the footer.
 - `public/third-party-notices.txt` lists every npm package the build ships to the browser, with each full licence text and its copyright lines, plus the libheif-js LGPL-3.0 section with its source offer. `npm run notices` builds and rewrites it. `npm run notices:check`, after `npm run build`, fails when the committed file is out of date; CI runs it. The libheif-js section is hand-written in `scripts/third-party-notices/libheif-js.txt` for version 1.23.5, and the script refuses another version until that text is checked.
-- **Takedown.** To revoke a share link someone reported, run `npm run takedown -- <share URL or token>`. It hashes the token as `worker/share.ts` does, sets `revoked_at` through `wrangler d1 execute`, and prints the link's capture, creation time and views. It works on the local dev database (`.wrangler/state`) unless you add `--remote`, which changes production D1 and needs Cloudflare credentials (`wrangler login` or `CLOUDFLARE_API_TOKEN`). With `--remote`, `--database <name>` names another database than `site-creator-d1`. It exits 0 when the link is revoked or already was, 1 when no link has that token or the command fails, and 2 on a usage error. Nothing is deleted: the owner still sees the revoked link in the Share panel.
+- **Takedown.** To revoke a share link someone reported, run `npm run takedown -- <share URL or token>`. It hashes the token as `worker/share.ts` does, sets `revoked_at` through `wrangler d1 execute`, and prints the link's capture, creation time and views. It works on the local dev database (`.wrangler/state`) unless you add `--remote`, which changes production D1 and needs Cloudflare credentials (`wrangler login` or `CLOUDFLARE_API_TOKEN`). `--remote` needs `--database <name>`, the production database's name ([docs/DEPLOY.md](docs/DEPLOY.md), step 2); there is no default. It exits 0 when the link is revoked or already was, 1 when no link has that token or the command fails, and 2 on a usage error. Nothing is deleted: the owner still sees the revoked link in the Share panel.
 
 ## Local development
 
@@ -168,7 +166,7 @@ Video captures also need ffmpeg: `brew install ffmpeg`.
 
 Setup verifies the Brush download and an existing `.local/bin/brush_app` against pinned SHA-256 checksums, and reinstalls on mismatch. It keeps `.dev.vars` at mode 0600. Alignment (`gpu-worker/mac_pipeline.py`) applies EXIF orientation, skips files it cannot read, matches exhaustively up to 100 photos (sequentially above that, retrying exhaustively below 90% registration for sets of up to 300 photos), and rotates the model so up is +Z for the viewer. COLMAP uses every core; set `SPATIAL_COLMAP_THREADS` to limit it. On an idle M1 Pro (16 GB), 64 photos take about 6 minutes to align and 17 minutes to train 7000 steps; a busy machine can take several times longer (see `docs/plan/runs/`). The worker automatically holds `caffeinate -i -w <worker pid>` throughout each job, including downloads and uploads, and terminates/reaps it when the job ends or the worker stops. This replaces the manual `caffeinate -i` wrapper; idle workers may sleep. If caffeinate cannot start, the worker logs once and continues. Forced sleep can still suspend heartbeats: more than 10 minutes asleep expires the lease. Brush runs in the job’s temporary directory, so its `target/` autotune cache is removed with the job. The startup pycolmap availability check does not import it; only the alignment subprocess imports pycolmap, preserving the worker’s signal handlers.
 
-Private hosting may require gateway authentication in addition to the worker token. Configure your host's supported service access; optional JSON `SPATIAL_GATEWAY_HEADERS` are added to worker requests. A worker token does **not** bypass Sites sign-in. Do not make the site public to work around this. A Linux GPU and a working authenticated connection are required to validate actual reconstruction end to end.
+Private hosting may require gateway authentication in addition to the worker token. Configure your host's supported service access; optional JSON `SPATIAL_GATEWAY_HEADERS` are added to worker requests. A worker token does **not** bypass Sites sign-in. Do not make the site public to work around this. `python3 gpu-worker/worker.py --check` proves the URL, the token and the gateway access with one read-only request and exits; `--status` also prints the queue and cron status ([docs/DEPLOY.md](docs/DEPLOY.md) step 10). A Linux GPU and a working authenticated connection are required to validate actual reconstruction end to end.
 
 ### Worker contract
 
@@ -176,6 +174,7 @@ All endpoints require `Authorization: Bearer <WORKER_TOKEN>`. After claiming, se
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
+| GET | `/api/worker/status` | Operator status: capture counts by status, the oldest queued capture's age, stuck deletions, failures in the last 24 hours, captures whose garbage collection gave up, and the ages of the last GPU worker call and the last cron run. Counts and ages only, no owner data; records no worker heartbeat (spec §7.17) |
 | POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null. Body `{ "preview": true }` claims into `previewing` (at most 4 KB, else 413). The job's `checkpoint` is `{ backend, version, inputs, bytes }` when an earlier attempt saved its alignment, else null |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | GET | `/api/worker/:id/video` | Video captures (`source_kind: "video"`, `images: []`): download the source video |
@@ -194,6 +193,8 @@ The prototype limits captures to 12–200 photos, 20 MB per image, 1 GB total, 9
 ## Hosting and architecture
 
 The Sites vinext starter produces a Cloudflare Worker. `.openai/hosting.json` declares DB (D1) and BUCKET (R2). `worker/api.ts` handles capture and worker routes; the remainder goes through vinext. The schema comes only from the Drizzle migrations in `drizzle/` (edit `db/schema.ts`, then `npm run db:generate`). The build packages them for the host, and the API never runs DDL. Locally, `npm run dev` applies them first through its `predev` hook (idempotent, and it creates `.wrangler/` on a fresh checkout); `npm run db:migrate:local` runs the same step by itself. The Worker also exports a `scheduled` handler for the 5-minute Cron Trigger (stale leases, finishing capture deletions, then attempt garbage collection), configured in `vite.config.ts`.
+
+To deploy, follow [docs/DEPLOY.md](docs/DEPLOY.md): bindings and secrets, the gateway rules, migrations and the queue drain, D1 backup and rollback, starting the GPU worker, and `npm run smoke:prod <url>`, which checks a live site through its gateway (no forged identity gets in, the anonymous paths answer, the GPU worker's route is reachable, the cron ran in the last 10 minutes). Each cron run records itself, and `GET /api/worker/status` reports it.
 
 Cloudflare hosts the web app, metadata, and files; Gaussian-splat training runs on the separate CUDA host. Browser requests cannot choose worker commands or file paths. User-facing responses never include worker tokens or leases.
 

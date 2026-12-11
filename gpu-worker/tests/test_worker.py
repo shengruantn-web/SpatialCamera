@@ -2358,5 +2358,106 @@ class TransportSecurityTests(unittest.TestCase):
         self.assertIn("--url must use https:// for spatial.example", stderr.getvalue())
 
 
+STATUS = {"captures": {"uploading": 0, "queued": 2, "previewing": 0, "aligning": 0, "training": 1, "exporting": 0,
+                       "ready": 5, "failed": 1, "deleting": 0},
+          "oldest_queued_age_s": 42, "stuck_deletions": 0, "failed_last_24h": 1, "gc_gave_up": 0,
+          "worker_seen_age_s": 7, "cron_run_age_s": 120}
+
+
+class SiteHandler(http.server.BaseHTTPRequestHandler):
+    """Answers every request with the server's `answer` (code, content type, body) and records it."""
+
+    def log_message(self, *args):
+        pass
+
+    def respond(self):
+        self.server.seen.append((self.command, self.path, self.headers.get("Authorization"),
+                                 self.headers.get("X-Gateway-Service"), self.headers.get("X-Job-Lease")))
+        code, content_type, body = self.server.answer
+        self.send_response(code)
+        if 300 <= code < 400:
+            self.send_header("Location", "/sign-in")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = respond
+
+
+class ConnectionCheckTests(unittest.TestCase):
+    """S20 (spec §7.17): --check and --status prove the URL, the token and the gateway's service access with one
+    read-only GET, before and without the training tools, and never print the token or the gateway headers."""
+
+    TOKEN = "t" * 32
+    GATEWAY_SECRET = "gateway-service-secret"
+    start = TransportSecurityTests.start
+
+    def site(self, code, content_type, body):
+        server = self.start(SiteHandler)
+        server.seen = []
+        server.answer = (code, content_type, body if isinstance(body, bytes) else json.dumps(body).encode())
+        return server
+
+    def run_cli(self, port, *flags):
+        environment = {"WORKER_TOKEN": self.TOKEN,
+                       "SPATIAL_GATEWAY_HEADERS": json.dumps({"X-Gateway-Service": self.GATEWAY_SECRET})}
+        with mock.patch.object(sys, "argv", [worker.__file__, "--url", f"http://127.0.0.1:{port}", *flags]), \
+                mock.patch.dict(os.environ, environment), \
+                mock.patch.object(worker.signal, "signal"), \
+                mock.patch.object(worker.shutil, "which", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                self.assertRaises(SystemExit) as raised:
+            runpy.run_path(worker.__file__, run_name="__main__")
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn(self.TOKEN, output)
+        self.assertNotIn(self.GATEWAY_SECRET, output)
+        return raised.exception.code, stdout.getvalue(), stderr.getvalue()
+
+    def test_check_is_one_authenticated_get_of_the_status_route(self):
+        site = self.site(200, "application/json", STATUS)
+        code, stdout, stderr = self.run_cli(site.server_port, "--check")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(site.seen, [("GET", "/api/worker/status", "Bearer " + self.TOKEN, self.GATEWAY_SECRET, None)])
+        self.assertIn("accepts this WORKER_TOKEN through the gateway; 2 captures queued", stdout)
+        self.assertNotIn("cron_run_age_s", stdout)
+
+    def test_status_prints_the_whole_status(self):
+        site = self.site(200, "application/json", STATUS)
+        code, stdout, _ = self.run_cli(site.server_port, "--status")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout[stdout.index("{"):]), STATUS)
+        self.assertEqual([method for method, *_ in site.seen], ["GET"])
+
+    def test_each_failure_exits_1_and_names_its_cause(self):
+        cases = [
+            (401, "application/json", {"error": "Unauthorized worker."},
+             "HTTP 401 from http://127.0.0.1:{port}/api/worker/status: Unauthorized worker. WORKER_TOKEN does not match"),
+            (503, "application/json", {"error": "GPU worker authentication is not configured."},
+             "HTTP 503 from http://127.0.0.1:{port}/api/worker/status: GPU worker authentication is not configured."),
+            (404, "application/json", {"error": "Not found."}, "older than this worker; deploy the current one"),
+            (302, "text/html", b"", "HTTP 302 from http://127.0.0.1:{port}/api/worker/status: not the app's answer"),
+            (403, "text/html", b"<html>Sign in to continue</html>", "Grant this machine service access to /api/worker/*"),
+            (200, "text/html", b"<html>Sign in to continue</html>", "non-JSON response"),
+            (200, "application/json", {"ok": True}, "JSON that is not the status"),
+        ]
+        for status, content_type, body, message in cases:
+            with self.subTest(status=status, message=message):
+                site = self.site(status, content_type, body)
+                code, stdout, stderr = self.run_cli(site.server_port, "--check")
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(message.format(port=site.server_port), stderr)
+                self.assertEqual([path for _, path, *_ in site.seen], ["/api/worker/status"])
+
+    def test_an_unreachable_site_exits_1(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        code, _, stderr = self.run_cli(port, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn(f"Check failed: http://127.0.0.1:{port}/api/worker/status:", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

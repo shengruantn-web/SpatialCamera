@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { applyMigrations } from '../db/migrate.mjs';
-import { LOCAL_DATABASE, shareToken, takedown, takedownOutcome, takedownSql, tokenHash, wranglerArgs, wranglerConfig } from '../scripts/takedown.mjs';
+import { LOCAL_DATABASE, parseCommand, shareToken, takedown, takedownOutcome, takedownSql, tokenHash, wranglerArgs, wranglerConfig } from '../scripts/takedown.mjs';
 
 let worker;
 before(async () => {
@@ -73,6 +73,18 @@ test('local runs use the dev database entry; remote runs look the database up by
     ['d1', 'execute', 'DB', '--config', '/c.json', '--local', '--persist-to', '/state', '--json', '--command', 'SQL']);
   assert.deepEqual(wranglerArgs({ remote: true, database: 'prod-db', config: '/c.json', persistTo: '/state', sql: 'SQL' }),
     ['d1', 'execute', 'prod-db', '--config', '/c.json', '--remote', '--json', '--command', 'SQL']);
+});
+
+// S20: the dev server's placeholder name is never a production target, so --remote has no default database.
+test('--remote runs only with the production database named; --database only with --remote', () => {
+  assert.deepEqual(parseCommand([TOKEN]), { input: TOKEN, remote: false, database: undefined });
+  assert.deepEqual(parseCommand([TOKEN, '--remote', '--database', 'prod-db']), { input: TOKEN, remote: true, database: 'prod-db' });
+  assert.throws(() => parseCommand([TOKEN, '--remote']), /--remote needs --database <name>/);
+  assert.throws(() => parseCommand([TOKEN, '--database', 'prod-db']), /--database needs --remote/);
+  assert.throws(() => parseCommand([]), /exactly one/);
+  assert.throws(() => parseCommand([TOKEN, TOKEN]), /exactly one/);
+  assert.throws(() => parseCommand([TOKEN, '--remot']), /Unknown option/);
+  assert.deepEqual(parseCommand(['--help']), { help: true });
 });
 
 test('a local takedown revokes the link in the file the dev server uses', { timeout: 60_000 }, async () => {

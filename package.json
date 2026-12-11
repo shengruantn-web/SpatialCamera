@@ -16,6 +16,7 @@
     "notices": "vinext build && node scripts/third-party-notices.mjs",
     "notices:check": "node scripts/third-party-notices.mjs --check",
     "takedown": "node scripts/takedown.mjs",
+    "smoke:prod": "node scripts/smoke-prod.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
     "test:browser": "playwright test",

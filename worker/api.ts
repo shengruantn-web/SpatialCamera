@@ -85,18 +85,22 @@ const isStale = (row: { status?: unknown; updated_at?: unknown }, now: number) =
 /**
  * Expired worker leases become actionable failures, never fabricated progress.
  * Runs from the Cron Trigger (worker/index.ts `scheduled`), on every claim, and from the owner list only
- * when it returned a stale row — never unconditionally per request.
+ * when it returned a stale row — never unconditionally per request. `also` joins the same batch.
  */
-export async function sweepStaleLeases(db: D1Database, now = Date.now()) {
+export async function sweepStaleLeases(db: D1Database, now = Date.now(), ...also: D1PreparedStatement[]) {
   const [expired] = await db.batch([
     db.prepare(`UPDATE captures SET status='failed',error=?,lease=NULL,${UNPUBLISHED_CLEARED},failed_at=?,updated_at=? WHERE status IN (${ACTIVE_SQL}) AND updated_at < ?`)
       .bind(STALE_ERROR, now, now, now - LEASE_TTL_MS),
     // I1 repair: before S2 a worker-reported `failed` kept its lease (`ready` always cleared it).
     // Clears those rows in bounded batches over the status index instead of a migration backfill.
     db.prepare("UPDATE captures SET lease=NULL WHERE id IN (SELECT id FROM captures WHERE status='failed' AND lease IS NOT NULL LIMIT 100)"),
+    ...also,
   ]);
   return expired.meta.changes;
 }
+/** `worker_health` rows: 'gpu' on every authenticated worker call but the status route, 'cron' on every scheduled run (S20). */
+const heartbeat = (db: D1Database, id: "gpu" | "cron", now: number) =>
+  db.prepare("INSERT INTO worker_health (id,last_seen) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen").bind(id, now);
 /** Same as the sweep, for one capture already read and found stale (keeps reads write-free otherwise). */
 async function expireCapture(db: D1Database, id: string, now: number) {
   await db.prepare(`UPDATE captures SET status='failed',error=?,lease=NULL,${UNPUBLISHED_CLEARED},failed_at=?,updated_at=? WHERE id=? AND status IN (${ACTIVE_SQL}) AND updated_at < ?`)
@@ -104,7 +108,9 @@ async function expireCapture(db: D1Database, id: string, now: number) {
 }
 export async function handleScheduled(env: Pick<ApiEnv, "DB" | "BUCKET">) {
   if (!env.DB) return;
-  await sweepStaleLeases(env.DB);
+  // S20: the run records itself in the sweep's batch, so it costs no extra subrequest (§7.17).
+  const now = Date.now();
+  await sweepStaleLeases(env.DB, now, heartbeat(env.DB, "cron", now));
   if (!env.BUCKET) return;
   // S7: deletions first, within their own share of the run's subrequests; the attempt collection gets
   // the rest less the orphan sweep's fixed share, so the run as a whole still makes at most
@@ -576,6 +582,39 @@ async function verifyWorker(request: Request, env: ApiEnv) {
   for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
   if (difference) fail("Unauthorized worker.", 401);
 }
+// ---- S20 (spec §7.17): operator status --------------------------------------------------------------
+const STATUSES = ["uploading", "queued", ...active, "ready", "failed", "deleting"];
+/** Three missed cron runs. */
+const STUCK_DELETION_MS = 15 * 60_000;
+const ageSeconds = (at: number | null, now: number) => at == null ? null : Math.max(0, Math.floor((now - at) / 1000));
+/** `GET /api/worker/status`: counts and ages from one D1 batch, never an id, owner, name, key or lease. */
+async function operationsStatus(db: D1Database, now: number) {
+  const [counts, summary] = await db.batch([
+    db.prepare("SELECT status,COUNT(*) AS n FROM captures GROUP BY status"),
+    // A deletion is stuck when it still holds objects 15 minutes after its last change, or its tombstone
+    // outlived the grace window by as much.
+    db.prepare(`SELECT (SELECT MIN(COALESCE(queued_at,updated_at)) FROM captures WHERE status='queued') AS oldest_queued,
+      (SELECT COUNT(*) FROM captures WHERE status='deleting' AND updated_at < CASE WHEN gc_pending>0 THEN ?1 ELSE ?2 END) AS stuck_deletions,
+      (SELECT COUNT(*) FROM captures WHERE status='failed' AND failed_at >= ?3) AS failed_last_24h,
+      (SELECT COUNT(*) FROM captures WHERE gc_pending > ?4 AND status IN ('ready','failed')) AS gc_gave_up,
+      (SELECT last_seen FROM worker_health WHERE id='gpu') AS worker_seen,
+      (SELECT last_seen FROM worker_health WHERE id='cron') AS cron_ran`)
+      .bind(now - STUCK_DELETION_MS, now - PURGE_GRACE_MS - STUCK_DELETION_MS, now - 24 * 3600_000, GC_MAX_FAILURES),
+  ]);
+  const captures: Record<string, number> = Object.fromEntries(STATUSES.map(status => [status, 0]));
+  for (const { status, n } of counts.results as { status: string; n: number }[]) captures[status] = n;
+  const row = summary.results[0] as { oldest_queued: number | null; stuck_deletions: number; failed_last_24h: number; gc_gave_up: number; worker_seen: number | null; cron_ran: number | null };
+  return {
+    captures,
+    oldest_queued_age_s: ageSeconds(row.oldest_queued, now),
+    stuck_deletions: row.stuck_deletions,
+    failed_last_24h: row.failed_last_24h,
+    gc_gave_up: row.gc_gave_up,
+    worker_seen_age_s: ageSeconds(row.worker_seen, now),
+    cron_run_age_s: ageSeconds(row.cron_ran, now),
+  };
+}
+// ---- end S20 ----------------------------------------------------------------------------------------
 /**
  * S18a: with `revalidate`, the response carries the object's ETag and answers that request's
  * If-None-Match with a bodiless 304, so a `no-cache` response is cheap to reuse. (No Last-Modified is
@@ -727,7 +766,9 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
     const now = Date.now();
 
     if (isWorker) {
-      await env.DB.prepare("INSERT INTO worker_health (id,last_seen) VALUES ('gpu',?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen").bind(now).run();
+      // S20: before the heartbeat, so a probe never shows owners "Processor connected".
+      if (path[2] === "status" && path.length === 3 && request.method === "GET") return json(await operationsStatus(env.DB, now));
+      await heartbeat(env.DB, "gpu", now).run();
       if (path[2] === "claim" && request.method === "POST") {
         // S11 (ADR-0008): a worker that sends `{ preview: true }` starts in `previewing`; any other body
         // (older workers send `{}`) starts in `aligning` as before. The response names the stage.
