@@ -5,6 +5,8 @@ import json
 import math
 from pathlib import Path
 import random
+import runpy
+import struct
 import sys
 import tempfile
 import types
@@ -336,8 +338,22 @@ class RealPycolmapTransformTest(unittest.TestCase):
             self.assertAlmostEqual(float(image.projection_center()[2]), 1.5, places=6)
 
 
+def jpeg_claiming(width, height):
+    """A real 16x16 JPEG whose frame header claims width x height. Pillow sizes an image from its
+    header, so this stands in for a crafted upload without allocating its pixels."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16), (90, 140, 200)).save(buffer, "JPEG")
+    data = bytearray(buffer.getvalue())
+    frame = data.index(b"\xff\xc0")  # SOF0: marker, length, precision, then height and width
+    data[frame + 5:frame + 9] = struct.pack(">HH", height, width)
+    return bytes(data)
+
+
 @unittest.skipUnless(Image is not None, "Pillow is not installed")
 class NormalisePhotosTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
+
     def test_applies_orientation_six_and_strips_the_tag(self):
         with tempfile.TemporaryDirectory() as directory:
             source, destination = Path(directory, "photos"), Path(directory, "images")
@@ -401,6 +417,38 @@ class NormalisePhotosTest(unittest.TestCase):
 
             self.assertEqual([path.name for path in destination.iterdir()], ["frame_00001.jpg"])
             self.assertIn("Warning: skipping frame_00000.jpg", output.getvalue())
+
+    def test_photos_over_fifty_megapixels_are_skipped_before_any_decode(self):
+        """S18b (F3): the 50 MP browser cap, enforced from the header. Between the limit and twice it,
+        Pillow only warns, so that warning must count as a refusal too."""
+        with tempfile.TemporaryDirectory() as directory:
+            source, destination = Path(directory, "photos"), Path(directory, "images")
+            source.mkdir()
+            (source / "frame_00000.jpg").write_bytes(jpeg_claiming(8064, 6048))  # 48.8 MP, a 48 MP phone photo
+            (source / "frame_00001.jpg").write_bytes(jpeg_claiming(8000, 7000))  # 56 MP: Pillow alone warns
+            (source / "frame_00002.jpg").write_bytes(jpeg_claiming(10000, 10000))  # 100 MP: Pillow raises
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(pipeline.normalise_photos(source, destination), (0, 2))
+
+            self.assertEqual([path.name for path in destination.iterdir()], ["frame_00000.jpg"])
+            for name in ("frame_00001.jpg", "frame_00002.jpg"):
+                self.assertIn(f"Warning: skipping {name}; it is larger than 50 megapixels", output.getvalue())
+
+    def test_the_cli_names_the_failure_when_no_photo_is_usable(self):
+        """S18b (F3): the worker reports failure.json to the API instead of a generic alignment failure."""
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory, "photos"), Path(directory, "dataset")
+            source.mkdir()
+            (source / "frame_00000.jpg").write_bytes(jpeg_claiming(10000, 10000))
+            with mock.patch.dict(sys.modules, {"pycolmap": types.ModuleType("pycolmap")}), \
+                    mock.patch.object(sys, "argv", [pipeline.__file__, str(source), str(output)]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit) as raised:
+                runpy.run_path(pipeline.__file__, run_name="__main__")
+            self.assertEqual(raised.exception.code, 3)
+            self.assertEqual(json.loads((output / "failure.json").read_text()),
+                             {"error": "None of the uploaded files is a readable photo of at most 50 megapixels."})
 
 
 class MatcherChoiceTest(unittest.TestCase):

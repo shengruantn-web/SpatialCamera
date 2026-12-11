@@ -39,9 +39,11 @@ def blurred(image, radius=6):
     return image.filter(ImageFilter.GaussianBlur(radius))
 
 
-def probe_output(duration=20.0, rate="30000/1001"):
-    return json.dumps({"streams": [{"avg_frame_rate": rate, "r_frame_rate": rate, "duration": str(duration)}],
-                       "format": {"duration": str(duration)}})
+def probe_output(duration=20.0, rate="30000/1001", size=(1920, 1080)):
+    stream = {"avg_frame_rate": rate, "r_frame_rate": rate, "duration": str(duration)}
+    if size is not None:
+        stream.update(width=size[0], height=size[1])
+    return json.dumps({"streams": [stream], "format": {"duration": str(duration)}})
 
 
 class SelectionTests(unittest.TestCase):
@@ -146,16 +148,21 @@ class RunTests(unittest.TestCase):
         self.work = self.root / "candidates"
         self.report = self.root / "selection.json"
         self.commands = []
+        self.timeouts = []
         self.stdout = contextlib.redirect_stdout(io.StringIO())
         self.stdout.__enter__()
         self.addCleanup(self.stdout.__exit__, None, None, None)
 
-    def fake(self, frames, duration=30.0, probe_code=0, ffmpeg_code=0):
+    def fake(self, frames, duration=30.0, probe_code=0, ffmpeg_code=0, size=(1920, 1080), hangs=None):
         def run(command, **kwargs):
             self.commands.append(command)
+            self.timeouts.append(kwargs.get("timeout"))
             self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            if hangs and Path(command[0]).name.startswith(hangs):
+                raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
             if Path(command[0]).name.startswith("ffprobe"):
-                return subprocess.CompletedProcess(command, probe_code, probe_output(duration) if not probe_code else "", "bad")
+                output = probe_output(duration, size=size) if not probe_code else ""
+                return subprocess.CompletedProcess(command, probe_code, output, "bad")
             if not ffmpeg_code:
                 pattern = Path(command[-1])
                 pattern.parent.mkdir(parents=True, exist_ok=True)
@@ -193,13 +200,31 @@ class RunTests(unittest.TestCase):
         self.assertTrue(filters.startswith("fps=20.000000,scale="), filters)  # 600 candidates / 30 s cap → 20 fps
         self.assertIn(str(self.video), extract)
 
-    def test_too_long_unreadable_or_static_videos_fail_with_a_message(self):
+    def test_ffmpeg_is_capped_whatever_the_header_claims(self):
+        """S18b (F3): a header can understate a clip's length, so the decode itself is bounded."""
+        with self.fake([scene(index) for index in range(20)]), mock.patch.object(video_frames, "MIN_FRAMES", 12):
+            video_frames.run(self.video, self.photos, self.work, self.report)
+        probe, extract = self.commands
+        self.assertEqual(extract[extract.index("-t") + 1], str(video_frames.MAX_DURATION_S))
+        self.assertLess(extract.index("-t"), extract.index("-i"), "-t limits how much input is read")
+        self.assertEqual(extract[extract.index("-frames:v") + 1], str(video_frames.MAX_CANDIDATES))
+        self.assertEqual(extract[-1], str(self.work / "cand_%05d.jpg"))
+        self.assertEqual(self.timeouts, [video_frames.PROBE_TIMEOUT_S, video_frames.EXTRACT_TIMEOUT_S])
+        self.assertIn("width,height", probe[probe.index("-show_entries") + 1])
+
+    def test_too_long_unreadable_oversized_slow_or_static_videos_fail_with_a_message(self):
         static = [scene(1)] * 30
         cases = (
             (dict(frames=[], duration=601), "longer than ten minutes"),
             (dict(frames=[], probe_code=1), "could not be read"),
             (dict(frames=[], ffmpeg_code=1), "could not be extracted"),
             (dict(frames=static), "Too few sharp, distinct frames"),
+            # S18b (F3): resolution and time caps.
+            (dict(frames=[], size=(7680, 4321)), "larger than 8K"),
+            (dict(frames=[], size=(16384, 16384)), "larger than 8K"),
+            (dict(frames=[], size=None), "no readable frame size"),
+            (dict(frames=[], hangs="ffprobe"), "took too long to read"),
+            (dict(frames=[], hangs="ffmpeg"), "took over 30 minutes"),
         )
         for kwargs, message in cases:
             with self.subTest(message=message), self.fake(**kwargs), contextlib.redirect_stderr(io.StringIO()):
@@ -225,6 +250,19 @@ class RealFfmpegTests(unittest.TestCase):
             self.assertAlmostEqual(summary["candidates"], 180, delta=2)
             with Image.open(root / "photos/frame_00000.jpg") as first:
                 self.assertEqual(first.size[0] < first.size[1], True, "phone rotation is applied")
+
+    def test_the_decode_stops_at_the_duration_and_frame_caps(self):
+        """S18b (F3): a 6 s clip at 30 fps would give 180 candidates; each cap alone stops ffmpeg early."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            clip = root / "clip.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc2=size=320x180:rate=30:duration=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            str(clip)], check=True, timeout=120)
+            with mock.patch.object(video_frames, "MAX_DURATION_S", 2):
+                self.assertAlmostEqual(len(video_frames.extract(clip, root / "seconds", 30)), 60, delta=2)
+            with mock.patch.object(video_frames, "MAX_CANDIDATES", 25):
+                self.assertEqual(len(video_frames.extract(clip, root / "frames", 30)), 25)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import struct
 import sys
@@ -207,7 +208,8 @@ class WorkerTests(unittest.TestCase):
         job_root = self.process()
         self.assertEqual(len(server.uploads), 1)
         self.assertFalse(job_root.exists())
-        self.assertEqual(len(list(self.client.recovery_dir.glob("*.ply"))), 1)
+        # S18b (F9): a 409 may mean the owner deleted the capture, so even --recovery-dir keeps nothing.
+        self.assertFalse(self.client.recovery_dir.exists())
         failure = server.statuses[-1][2]
         self.assertEqual(failure["status"], "failed")
         self.assertIn("HTTP 409", failure["error"])
@@ -220,8 +222,38 @@ class WorkerTests(unittest.TestCase):
         recovered, = self.client.recovery_dir.glob("capture-*.ply")
         self.assertEqual(recovered.read_bytes(), ply_bytes())
         self.assertIn(str(recovered), self.output.getvalue())
+        self.assertEqual(stat.S_IMODE(self.client.recovery_dir.stat().st_mode), 0o700)  # S18b (F9)
+        self.assertEqual(stat.S_IMODE(recovered.stat().st_mode), 0o600)
         self.assertEqual(server.statuses[-1][2]["status"], "failed")
         self.assertIn("after 5 attempts", server.statuses[-1][2]["error"])
+
+    def test_without_a_recovery_dir_nothing_of_the_capture_stays_after_a_failed_upload(self):
+        """S18b (F9): recovery is a debugging flag; by default the validated PLY goes with the job."""
+        self.assertIsNone(worker.Worker("https://spatial.example", "t" * 32, 7000).recovery_dir)
+        self.client.recovery_dir = None
+        server = self.server(codes=(503,))
+        job_root = self.process()
+        self.assertEqual(len(server.uploads), 5)
+        self.assertEqual(list(self.root.iterdir()), [], f"{job_root} and any copy are gone")
+        self.assertNotIn("recovered", self.output.getvalue())
+        self.assertIn("after 5 attempts", server.statuses[-1][2]["error"])
+
+    def test_a_signal_or_interrupt_mid_job_still_removes_the_working_directory(self):
+        """S18b (F9): ExitSignals turns SIGTERM/SIGHUP into SystemExit and SIGINT into KeyboardInterrupt."""
+        self.server()
+        for interruption in (SystemExit(128 + signal.SIGTERM), KeyboardInterrupt()):
+            with self.subTest(interruption=type(interruption).__name__):
+                job_root = self.root / "job"
+
+                def stage(command, log_path, current_stage, lease_lost, **kwargs):
+                    (job_root / "photos/frame_00000.jpg").write_bytes(b"photo with EXIF")
+                    raise interruption
+
+                with mock.patch.object(worker.tempfile, "mkdtemp", side_effect=lambda **kw: job_root.mkdir() or str(job_root)), \
+                        mock.patch.object(self.client, "run", side_effect=stage), \
+                        self.assertRaises(type(interruption)):
+                    self.client.process({"id": "capture", "lease": "lease", "images": []})
+                self.assertFalse(job_root.exists())
 
     def test_invalid_result_is_rejected_before_upload(self):
         server = self.server()
@@ -330,7 +362,7 @@ class WorkerTests(unittest.TestCase):
     def test_empty_success_response_is_accepted(self):
         path = self.root / "result.ply"
         path.write_bytes(ply_bytes())
-        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"")):
+        with mock.patch.object(worker, "urlopen", return_value=io.BytesIO(b"")):
             self.client.upload_result("capture", "lease", path, threading.Event())
 
     def test_unknown_outcome_gets_only_one_confirmation_on_lease_loss(self):
@@ -389,18 +421,92 @@ class WorkerTests(unittest.TestCase):
     def test_startup_and_recovery_prune_to_newest_ten(self):
         recovery = self.client.recovery_dir
         recovery.mkdir()
+        now = time.time()
         for i in range(13):
             path = recovery / f"old-{i}.ply"
             path.write_bytes(ply_bytes())
-            os.utime(path, (i + 1, i + 1))
-        with mock.patch.object(self.client, "request", return_value={"job": None}):
+            os.utime(path, (now - 1000 + i, now - 1000 + i))
+        with mock.patch.object(self.client, "request", return_value={"job": None}), \
+                mock.patch.object(worker.tempfile, "gettempdir", return_value=str(self.root)):
             self.client.serve(once=True)
         self.assertEqual({p.name for p in recovery.glob("*.ply")},
                          {f"old-{i}.ply" for i in range(3, 13)})
-        self.server(codes=(409,))
+        self.server(codes=(503,))  # S18b (F9): a 409 no longer recovers, so the upload fails another way
         self.process()
         self.assertEqual(len(list(recovery.glob("*.ply"))), 10)
         self.assertFalse((recovery / "old-3.ply").exists())
+
+    def test_recovered_plys_expire_after_a_week(self):
+        """S18b (F9): even the debugging copies do not outlive the week."""
+        recovery = self.client.recovery_dir
+        recovery.mkdir()
+        fresh, stale = recovery / "fresh.ply", recovery / "stale.ply"
+        for path in (fresh, stale):
+            path.write_bytes(ply_bytes())
+        os.utime(stale, (time.time() - worker.RECOVERY_MAX_AGE_S - 60,) * 2)
+        with mock.patch.object(self.client, "request", return_value={"job": None}), \
+                mock.patch.object(worker.tempfile, "gettempdir", return_value=str(self.root)):
+            self.client.serve(once=True)
+        self.assertEqual([path.name for path in recovery.iterdir()], ["fresh.ply"])
+
+    def test_startup_removes_job_directories_left_by_a_dead_worker(self):
+        """S18b (F9): SIGKILL or power loss skips every finally; the next start removes what was left."""
+        dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                              capture_output=True, text=True, check=True)
+        dead_pid = int(dead.stdout)
+        temp = self.root / "tmp"
+        abandoned = temp / f"spatial-capture-{dead_pid}-a1b2c3d4"
+        live = temp / f"spatial-capture-{os.getpid()}-e5f6g7h8"
+        other = temp / "spatial-capture-notapid"
+        for directory in (abandoned, live, other):
+            (directory / "photos").mkdir(parents=True)
+            (directory / "photos/frame_00000.jpg").write_bytes(b"photo with EXIF")
+        with mock.patch.object(self.client, "request", return_value={"job": None}), \
+                mock.patch.object(worker.tempfile, "gettempdir", return_value=str(temp)):
+            self.client.serve(once=True)
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(live.exists(), "a running worker's job is left alone")
+        self.assertTrue(other.exists())
+        self.assertIn(f"Removed {abandoned}", self.output.getvalue())
+
+    def test_job_directories_are_named_for_the_worker_process(self):
+        self.server()
+        made = []
+        real = tempfile.mkdtemp
+
+        def mkdtemp(**kwargs):
+            made.append(real(dir=self.root, **kwargs))
+            return made[-1]
+
+        def stage(command, log_path, current_stage, lease_lost, **kwargs):
+            raise RuntimeError("stop after the directory exists")
+
+        with mock.patch.object(worker.tempfile, "mkdtemp", side_effect=mkdtemp), \
+                mock.patch.object(self.client, "run", side_effect=stage):
+            self.client.process({"id": "capture", "lease": "lease", "images": []})
+        self.assertTrue(Path(made[0]).name.startswith(f"spatial-capture-{os.getpid()}-"), made)
+        self.assertFalse(Path(made[0]).exists())
+
+    def test_a_named_alignment_failure_reaches_the_owner(self):
+        """S18b (F3): mac_pipeline.py names a failure in dataset/failure.json, e.g. every photo over 50 MP."""
+        server = self.server()
+        job_root = self.root / "job"
+        message = "None of the uploaded files is a readable photo of at most 50 megapixels."
+
+        def directory(**kwargs):
+            job_root.mkdir()
+            return str(job_root)
+
+        def stage(command, log_path, current_stage, lease_lost, **kwargs):
+            (job_root / "dataset").mkdir()
+            (job_root / "dataset/failure.json").write_text(json.dumps({"error": message}))
+            raise RuntimeError("Aligning failed. Try sharper photos with more overlap and a still subject.")
+
+        with mock.patch.object(worker.tempfile, "mkdtemp", side_effect=directory), \
+                mock.patch.object(self.client, "run", side_effect=stage):
+            self.client.process({"id": "capture", "lease": "lease", "images": []})
+        self.assertEqual(server.statuses[-1][2], {"status": "failed", "error": message})
+        self.assertFalse(job_root.exists())
 
     def test_training_failure_removes_working_directory(self):
         self.server()
@@ -463,12 +569,11 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Completed capture capture", self.output.getvalue())
 
     @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
-    def test_spz_lease_loss_stops_before_the_ply_and_recovers_it(self):
+    def test_spz_lease_loss_stops_before_the_ply_and_keeps_nothing(self):
         server = self.server(codes=(200, 409, 200))
         self.process(gaussian_ply_bytes())
         self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT, SPZ_PUT])
-        recovered, = self.client.recovery_dir.glob("capture-*.ply")
-        self.assertEqual(recovered.read_bytes(), gaussian_ply_bytes())
+        self.assertFalse(self.client.recovery_dir.exists(), "S18b (F9): the capture may have been deleted")
         self.assertEqual(server.statuses[-1][2]["status"], "failed")
         self.assertIn("SPZ upload aborted: HTTP 409", server.statuses[-1][2]["error"])
 
@@ -497,12 +602,11 @@ class WorkerTests(unittest.TestCase):
                 self.assertNotIn("failed", [status[2].get("status") for status in server.statuses])
 
     @unittest.skipUnless(HAS_NUMPY, "SPZ conversion needs numpy")
-    def test_lod_lease_loss_stops_before_the_spz_and_recovers_the_ply(self):
+    def test_lod_lease_loss_stops_before_the_spz_and_keeps_nothing(self):
         server = self.server(codes=(409, 200))
         self.process(gaussian_ply_bytes())
         self.assertEqual([path for path, _, _ in server.uploads], [LOD_PUT])
-        recovered, = self.client.recovery_dir.glob("capture-*.ply")
-        self.assertEqual(recovered.read_bytes(), gaussian_ply_bytes())
+        self.assertFalse(self.client.recovery_dir.exists(), "S18b (F9): the capture may have been deleted")
         self.assertEqual(server.statuses[-1][2]["status"], "failed")
         self.assertIn("LOD upload aborted: HTTP 409", server.statuses[-1][2]["error"])
 
@@ -600,7 +704,8 @@ class WorkerFollowupTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32, "SPATIAL_GATEWAY_HEADERS": "{}"}), \
                     mock.patch.object(worker.signal, "signal"), \
                     mock.patch.object(worker.shutil, "which", return_value="/fake/brush"), \
-                    mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b'{"job": null}')), \
+                    mock.patch.object(worker.urllib.request, "build_opener",
+                                      return_value=mock.Mock(open=mock.Mock(return_value=io.BytesIO(b'{"job": null}')))), \
                     contextlib.redirect_stderr(io.StringIO()):
                 if available and probe_code == 0:
                     runpy.run_path(worker.__file__, run_name="__main__")
@@ -624,7 +729,7 @@ class WorkerFollowupTests(unittest.TestCase):
                     if request.method == "PATCH":
                         requests.append((request.full_url, request.get_header("X-job-lease"), json.loads(request.data)))
                     return io.BytesIO(b"{}")
-                with mock.patch.object(worker.urllib.request, "urlopen", side_effect=urlopen), \
+                with mock.patch.object(worker, "urlopen", side_effect=urlopen), \
                         mock.patch.object(self.client, "run", side_effect=self.stage):
                     self.client.process(self.job)
                 training = [body for _, _, body in requests if body["status"] == "training"]
@@ -781,7 +886,7 @@ class MockWorkerTests(WorkerTests):
             self.assertEqual(b"".join(iter(lambda: request.data.read(16), b"")), ply_bytes())
             return io.BytesIO(b"{}")
 
-        with path.open("rb") as source, mock.patch.object(worker.urllib.request, "urlopen", side_effect=urlopen):
+        with path.open("rb") as source, mock.patch.object(worker, "urlopen", side_effect=urlopen):
             self.assertEqual(self.client.request("capture/result", "PUT", source, "lease"), {})
 
 
@@ -1094,7 +1199,7 @@ def claim(*args, **kwargs):
 sys.argv = [{worker.__file__!r}, '--once', '--recovery-dir', {str(root / 'recovered')!r}]
 with mock.patch.dict(os.environ, {{'WORKER_TOKEN': 't' * 32, 'SPATIAL_GATEWAY_HEADERS': '{{}}'}}), \\
         mock.patch('shutil.which', return_value='/test/binary'), \\
-        mock.patch('urllib.request.urlopen', side_effect=claim):
+        mock.patch('urllib.request.build_opener', return_value=mock.Mock(open=claim)):
     try:
         runpy.run_path({worker.__file__!r}, run_name='__main__')
     except BaseException:
@@ -1103,6 +1208,46 @@ with mock.patch.dict(os.environ, {{'WORKER_TOKEN': 't' * 32, 'SPATIAL_GATEWAY_HE
 """
                 fields = self.run_worker_script(script, marker, sig)
                 self.assertEqual(fields[1], "0", "stage child must start with no blocked signals")
+
+    def test_a_signal_mid_job_removes_the_job_directory(self):
+        """S18b (F9): SIGTERM during a stage of a claimed job leaves nothing of the capture on disk."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker, jobs, record = root / "pid", root / "tmp", root / "job-dir"
+            jobs.mkdir()
+            child = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+            script = f"""
+import io, json, tempfile
+tempfile.tempdir = {str(jobs)!r}
+
+def respond(request, timeout):
+    if request.full_url.endswith('/claim'):
+        main = sys.modules['__main__']
+        real_run = main.Worker.run
+
+        def run(self, command, log_path, stage, lease_lost, **kwargs):
+            (log_path.parent / 'photos/frame_00000.jpg').write_bytes(b'photo with EXIF')
+            Path({str(record)!r}).write_text(str(log_path.parent))
+            real_run(self, [sys.executable, '-c', {child!r}, {str(marker)!r}], log_path, stage, lease_lost,
+                     poll_interval=0.01, terminate_timeout=0.1)
+            raise AssertionError('stage must be interrupted')
+
+        main.Worker.run = run
+        return io.BytesIO(json.dumps({{'job': {{'id': 'capture', 'lease': 'lease', 'images': []}}}}).encode())
+    return io.BytesIO(b'{{}}')
+
+sys.argv = [{worker.__file__!r}, '--once']
+with mock.patch.dict(os.environ, {{'WORKER_TOKEN': 't' * 32, 'SPATIAL_GATEWAY_HEADERS': '{{}}'}}), \\
+        mock.patch('shutil.which', return_value='/test/binary'), \\
+        mock.patch('urllib.request.build_opener', return_value=mock.Mock(open=respond)):
+    runpy.run_path({worker.__file__!r}, run_name='__main__')
+"""
+            self.run_worker_script(script, marker, signal.SIGTERM)
+            job_dir = Path(record.read_text())
+            self.assertEqual(job_dir.parent, jobs.resolve())
+            self.assertTrue(job_dir.name.startswith("spatial-capture-"), job_dir)
+            self.assertFalse(job_dir.exists())
+            self.assertEqual(list(jobs.iterdir()), [])
 
     def test_job_signal_reaps_caffeinate_outside_stage_group(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1291,7 +1436,7 @@ class VideoJobTests(unittest.TestCase):
         return run
 
     def process(self, which=lambda name: f"/found/{name}", **stage):
-        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=self.urlopen), \
+        with mock.patch.object(worker, "urlopen", side_effect=self.urlopen), \
                 mock.patch.object(worker.shutil, "which", side_effect=which), \
                 mock.patch.object(self.client, "download", side_effect=self.download) as download, \
                 mock.patch.object(self.client, "run", side_effect=self.stage(**stage)) as run:
@@ -1336,7 +1481,7 @@ class VideoJobTests(unittest.TestCase):
             seen.append(request)
             return io.BytesIO(body)
         destination = self.root / "video.mp4"
-        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=urlopen), \
+        with mock.patch.object(worker, "urlopen", side_effect=urlopen), \
                 mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}):
             self.client.download("capture/video", destination, "lease", len(body))
             self.assertEqual(destination.read_bytes(), body)
@@ -1353,7 +1498,8 @@ class VideoJobTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32, "SPATIAL_GATEWAY_HEADERS": "{}"}), \
                 mock.patch.object(worker.signal, "signal"), \
                 mock.patch.object(worker.shutil, "which", side_effect=lambda name: None if name.startswith("ff") else "/fake/brush"), \
-                mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b'{"job": null}')):
+                mock.patch.object(worker.urllib.request, "build_opener",
+                                  return_value=mock.Mock(open=mock.Mock(return_value=io.BytesIO(b'{"job": null}')))):
             runpy.run_path(worker.__file__, run_name="__main__")
         self.assertIn("Warning: ffmpeg and ffprobe not found; video captures will fail", self.output.getvalue())
         self.assertIn("No queued captures.", self.output.getvalue())
@@ -1428,7 +1574,7 @@ class PreviewTests(unittest.TestCase):
 
     def process(self, preview_put_code=200, **stage):
         self.preview_put_codes = list(preview_put_code) if isinstance(preview_put_code, list) else [preview_put_code]
-        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=self.urlopen), \
+        with mock.patch.object(worker, "urlopen", side_effect=self.urlopen), \
                 mock.patch.object(self.client, "run", side_effect=self.stage(**stage)):
             self.client.process(self.job)
 
@@ -1502,7 +1648,7 @@ class PreviewTests(unittest.TestCase):
         def urlopen(request, timeout):
             bodies.append(json.loads(request.data))
             return io.BytesIO(b'{"job": null}')
-        with mock.patch.object(worker.urllib.request, "urlopen", side_effect=urlopen):
+        with mock.patch.object(worker, "urlopen", side_effect=urlopen):
             self.client.serve(once=True)
             self.client.preview = "off"
             self.client.serve(once=True)
@@ -1559,7 +1705,8 @@ class PreviewTests(unittest.TestCase):
                     mock.patch.object(sys, "argv", [worker.__file__, *argv, "--url", "http://127.0.0.1:1", "--once"]), \
                     mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32}), \
                     mock.patch.object(worker.signal, "signal"), \
-                    mock.patch("urllib.request.urlopen", side_effect=AssertionError("the CLI must not reach a server")), \
+                    mock.patch("urllib.request.build_opener", return_value=mock.Mock(
+                        open=mock.Mock(side_effect=AssertionError("the CLI must not reach a server")))), \
                     contextlib.redirect_stderr(io.StringIO()) as stderr, \
                     self.assertRaises(SystemExit) as raised:
                 runpy.run_path(worker.__file__, run_name="__main__")
@@ -1589,7 +1736,7 @@ class CheckpointTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(worker.tempfile, "mkdtemp", side_effect=self.mkdtemp))
         self.stack.enter_context(mock.patch.object(worker, "load_spz", return_value=mock.Mock(convert=PreviewTests.convert)))
         self.stack.enter_context(mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}))
-        self.stack.enter_context(mock.patch.object(worker.urllib.request, "urlopen", side_effect=self.urlopen))
+        self.stack.enter_context(mock.patch.object(worker, "urlopen", side_effect=self.urlopen))
         self.client = self.make_client("brush")
         self.inputs = self.digest(self.PHOTOS)
         self.job = {"id": "capture", "lease": "lease", "status": "aligning", "source_kind": "photos",
@@ -1946,16 +2093,125 @@ class CheckpointTests(unittest.TestCase):
 
     def test_downloads_stop_one_byte_past_the_expected_size(self):
         destination = self.root / "download"
-        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
+        with mock.patch.object(worker, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
             with self.assertRaisesRegex(RuntimeError, r"\AThe checkpoint download was incomplete\. Retry the capture\.\Z"):
                 self.client.download("capture/checkpoint", destination, "lease", 10, label="checkpoint")
         self.assertEqual(destination.stat().st_size, 11)
-        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * 10)):
+        with mock.patch.object(worker, "urlopen", return_value=io.BytesIO(b"x" * 10)):
             self.client.download("capture/checkpoint", destination, "lease", 10, label="checkpoint")
         self.assertEqual(destination.stat().st_size, 10)
-        with mock.patch.object(worker.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
+        with mock.patch.object(worker, "urlopen", return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))):
             self.client.download("capture/video", destination, "lease")
         self.assertEqual(destination.stat().st_size, 3 * 1024 * 1024)
+
+
+class RecordingHandler(http.server.BaseHTTPRequestHandler):
+    """S18b (F10): a host that must never see a worker request. Records whatever reaches it."""
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        self.server.seen.append((self.command, self.path, self.headers.get("Authorization"), self.headers.get("X-Job-Lease")))
+        data = b'{"job": null}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_PUT = do_PATCH = answer
+
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    """Answers every request with the server's redirect code, pointing at the other host."""
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.send_response(self.server.code)
+        self.send_header("Location", self.server.target + self.path)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = do_PUT = do_PATCH = answer
+
+
+class TransportSecurityTests(unittest.TestCase):
+    """S18b (F10): the worker token never follows a redirect and never crosses the network in clear text."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.env = mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def start(self, handler):
+        try:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        except PermissionError as exc:
+            self.skipTest(f"sandbox denies localhost socket binding: {exc}")
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def close():
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+        self.addCleanup(close)
+        return server
+
+    def test_a_redirect_is_refused_and_the_token_never_reaches_the_other_host(self):
+        other = self.start(RecordingHandler)
+        other.seen = []
+        api = self.start(RedirectHandler)
+        api.target = f"http://127.0.0.1:{other.server_port}"
+        client = worker.Worker(f"http://127.0.0.1:{api.server_port}", "t" * 32, 7000)
+        calls = {
+            "claim": lambda: client.request("claim", "POST", {}),
+            "status": lambda: client.request("capture/status", "PATCH", {"status": "training"}, "lease"),
+            "photo": lambda: client.request("capture/photos/0", "GET", lease="lease", raw=True),
+            "download": lambda: client.download("capture/video", self.root / "video.mp4", "lease"),
+        }
+        for code in (301, 302, 303, 307, 308):
+            api.code = code
+            for name, call in calls.items():
+                with self.subTest(code=code, call=name), self.assertRaises(urllib.error.HTTPError) as raised:
+                    call()
+                raised.exception.close()
+                self.assertEqual(raised.exception.code, code)
+        self.assertEqual(other.seen, [])
+
+    def test_an_http_url_to_another_host_is_refused_at_construction(self):
+        for url in ("http://example.com", "http://spatial.example:3000/", "http://10.0.0.5:3000",
+                    "http://192.168.1.20", "http://localhost.example.com", "http://127.0.0.1.nip.io",
+                    "ftp://example.com", "file:///tmp/queue", "localhost:3000", "https://", "http://[::1"):
+            with self.subTest(url=url), self.assertRaises(ValueError) as raised:
+                worker.Worker(url, "t" * 32, 7000)
+            self.assertIn("--url", str(raised.exception))
+        for url in ("https://example.com", "https://spatial.example/base/", "http://localhost:3000",
+                    "HTTP://LOCALHOST", "http://127.0.0.1", "http://127.8.9.10:8787", "http://[::1]:8787"):
+            with self.subTest(url=url):
+                worker.Worker(url, "t" * 32, 7000)
+
+    def test_the_cli_refuses_an_http_url_before_any_request(self):
+        with mock.patch.object(sys, "argv", [worker.__file__, "--url", "http://spatial.example", "--once"]), \
+                mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32}), \
+                mock.patch.object(worker.signal, "signal"), \
+                mock.patch.object(worker.shutil, "which", return_value="/fake/binary"), \
+                mock.patch("urllib.request.build_opener", return_value=mock.Mock(
+                    open=mock.Mock(side_effect=AssertionError("the CLI must not reach a server")))), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                self.assertRaises(SystemExit) as raised:
+            runpy.run_path(worker.__file__, run_name="__main__")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--url must use https:// for spatial.example", stderr.getvalue())
 
 
 if __name__ == "__main__":
