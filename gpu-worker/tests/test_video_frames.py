@@ -39,9 +39,11 @@ def blurred(image, radius=6):
     return image.filter(ImageFilter.GaussianBlur(radius))
 
 
-def probe_output(duration=20.0, rate="30000/1001"):
-    return json.dumps({"streams": [{"avg_frame_rate": rate, "r_frame_rate": rate, "duration": str(duration)}],
-                       "format": {"duration": str(duration)}})
+def probe_output(duration=20.0, rate="30000/1001", size=(1920, 1080)):
+    stream = {"avg_frame_rate": rate, "r_frame_rate": rate, "duration": str(duration)}
+    if size is not None:
+        stream.update(width=size[0], height=size[1])
+    return json.dumps({"streams": [stream], "format": {"duration": str(duration)}})
 
 
 class SelectionTests(unittest.TestCase):
@@ -132,6 +134,11 @@ class ScoreTests(unittest.TestCase):
         self.assertGreater(score, 0)
 
 
+# libavutil's log line for a frame over -max_pixels, as ffmpeg 8.1 prints it.
+REFUSED_FRAME = ("[h264 @ 0x7b0b409880] [IMGUTILS @ 0x16f82e048] Picture size 640x480 exceeds specified max pixel "
+                 "count 100000, see the documentation if you wish to increase it\n")
+
+
 @unittest.skipUnless(HAS_IMAGING, "numpy and Pillow are needed")
 class RunTests(unittest.TestCase):
     """run() with ffprobe and ffmpeg mocked: the mock decodes a scripted list of frames."""
@@ -146,22 +153,28 @@ class RunTests(unittest.TestCase):
         self.work = self.root / "candidates"
         self.report = self.root / "selection.json"
         self.commands = []
+        self.timeouts = []
         self.stdout = contextlib.redirect_stdout(io.StringIO())
         self.stdout.__enter__()
         self.addCleanup(self.stdout.__exit__, None, None, None)
 
-    def fake(self, frames, duration=30.0, probe_code=0, ffmpeg_code=0):
+    def fake(self, frames, duration=30.0, probe_code=0, ffmpeg_code=0, size=(1920, 1080), hangs=None,
+             ffmpeg_log="decode error"):
         def run(command, **kwargs):
             self.commands.append(command)
+            self.timeouts.append(kwargs.get("timeout"))
             self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            if hangs and Path(command[0]).name.startswith(hangs):
+                raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
             if Path(command[0]).name.startswith("ffprobe"):
-                return subprocess.CompletedProcess(command, probe_code, probe_output(duration) if not probe_code else "", "bad")
+                output = probe_output(duration, size=size) if not probe_code else ""
+                return subprocess.CompletedProcess(command, probe_code, output, "bad")
             if not ffmpeg_code:
                 pattern = Path(command[-1])
                 pattern.parent.mkdir(parents=True, exist_ok=True)
                 for index, frame in enumerate(frames, 1):
                     frame.save(pattern.parent / (pattern.name % index), quality=92)
-            return subprocess.CompletedProcess(command, ffmpeg_code, "", "decode error")
+            return subprocess.CompletedProcess(command, ffmpeg_code, "", ffmpeg_log)
         return mock.patch.object(video_frames.subprocess, "run", side_effect=run)
 
     def test_sharp_distinct_frames_are_kept_in_order_and_blur_and_pauses_dropped(self):
@@ -193,13 +206,36 @@ class RunTests(unittest.TestCase):
         self.assertTrue(filters.startswith("fps=20.000000,scale="), filters)  # 600 candidates / 30 s cap → 20 fps
         self.assertIn(str(self.video), extract)
 
-    def test_too_long_unreadable_or_static_videos_fail_with_a_message(self):
+    def test_ffmpeg_is_capped_whatever_the_header_claims(self):
+        """S18b (F3): a header can understate a clip's length, so the decode itself is bounded."""
+        with self.fake([scene(index) for index in range(20)]), mock.patch.object(video_frames, "MIN_FRAMES", 12):
+            video_frames.run(self.video, self.photos, self.work, self.report)
+        probe, extract = self.commands
+        self.assertEqual(extract[extract.index("-t") + 1], str(video_frames.MAX_DURATION_S))
+        self.assertLess(extract.index("-t"), extract.index("-i"), "-t limits how much input is read")
+        self.assertEqual(extract[extract.index("-frames:v") + 1], str(video_frames.MAX_CANDIDATES))
+        self.assertEqual(extract[extract.index("-max_pixels") + 1], str(video_frames.MAX_VIDEO_PIXELS))
+        self.assertLess(extract.index("-max_pixels"), extract.index("-i"), "a decoder option goes before -i")
+        self.assertEqual(extract[-1], str(self.work / "cand_%05d.jpg"))
+        self.assertEqual(self.timeouts, [video_frames.PROBE_TIMEOUT_S, video_frames.EXTRACT_TIMEOUT_S])
+        self.assertIn("width,height", probe[probe.index("-show_entries") + 1])
+
+    def test_too_long_unreadable_oversized_slow_or_static_videos_fail_with_a_message(self):
         static = [scene(1)] * 30
         cases = (
             (dict(frames=[], duration=601), "longer than ten minutes"),
             (dict(frames=[], probe_code=1), "could not be read"),
             (dict(frames=[], ffmpeg_code=1), "could not be extracted"),
             (dict(frames=static), "Too few sharp, distinct frames"),
+            # S18b (F3): resolution and time caps.
+            (dict(frames=[], size=(7680, 4321)), "larger than 8K"),
+            (dict(frames=[], size=(16384, 16384)), "larger than 8K"),
+            (dict(frames=[], size=None), "no readable frame size"),
+            (dict(frames=[], hangs="ffprobe"), "took too long to read"),
+            (dict(frames=[], hangs="ffmpeg"), "took over 30 minutes"),
+            # ffmpeg skips a frame over -max_pixels and can still exit 0.
+            (dict(frames=[scene(index) for index in range(20)], ffmpeg_log=REFUSED_FRAME), "frames larger than 8K"),
+            (dict(frames=[], ffmpeg_code=234, ffmpeg_log=REFUSED_FRAME), "frames larger than 8K"),
         )
         for kwargs, message in cases:
             with self.subTest(message=message), self.fake(**kwargs), contextlib.redirect_stderr(io.StringIO()):
@@ -225,6 +261,44 @@ class RealFfmpegTests(unittest.TestCase):
             self.assertAlmostEqual(summary["candidates"], 180, delta=2)
             with Image.open(root / "photos/frame_00000.jpg") as first:
                 self.assertEqual(first.size[0] < first.size[1], True, "phone rotation is applied")
+
+    def test_the_decode_stops_at_the_duration_and_frame_caps(self):
+        """S18b (F3): a 6 s clip at 30 fps would give 180 candidates; each cap alone stops ffmpeg early."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            clip = root / "clip.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc2=size=320x180:rate=30:duration=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            str(clip)], check=True, timeout=120)
+            with mock.patch.object(video_frames, "MAX_DURATION_S", 2):
+                self.assertAlmostEqual(len(video_frames.extract(clip, root / "seconds", 30)), 60, delta=2)
+            with mock.patch.object(video_frames, "MAX_CANDIDATES", 25):
+                self.assertEqual(len(video_frames.extract(clip, root / "frames", 30)), 25)
+
+    def test_a_frame_over_the_limit_after_a_resolution_change_is_refused_not_decoded(self):
+        """ffprobe reads only the first frame's size. A stream that grows mid-clip must not reach a
+        full-size decode: ffmpeg's decoder refuses the frame, and the owner is told why."""
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            root = Path(temp)
+            parts = []
+            for size in ("320x240", "640x480"):
+                part = root / f"{size}.h264"
+                subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                                "-i", f"testsrc2=size={size}:rate=10:duration=3", "-c:v", "libx264",
+                                "-pix_fmt", "yuv420p", "-f", "h264", str(part)], check=True, timeout=120)
+                parts.append(part.read_bytes())
+            raw, clip = root / "grows.h264", root / "grows.mp4"
+            raw.write_bytes(b"".join(parts))  # one H.264 stream whose second half has a larger SPS
+            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(raw),
+                            "-c", "copy", str(clip)], check=True, timeout=120)
+            self.assertEqual(video_frames.probe(clip)[2], (320, 240), "ffprobe sees only the small start")
+            with mock.patch.object(video_frames, "MAX_VIDEO_PIXELS", 320 * 240 * 2), \
+                    self.assertRaisesRegex(video_frames.ExtractionError, "frames larger than 8K"):
+                video_frames.run(clip, root / "photos", root / "work", root / "report.json")
+            for candidate in (root / "work").glob("*.jpg"):
+                with Image.open(candidate) as image:
+                    self.assertEqual(image.size, (320, 240), "no 640x480 frame was decoded")
 
 
 if __name__ == "__main__":

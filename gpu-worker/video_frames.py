@@ -4,9 +4,12 @@ Run as a worker stage (a subprocess, so the stage timeout, heartbeat and process
 
     video_frames.py VIDEO PHOTOS_DIR --work DIR --report selection.json [--ffmpeg BIN] [--ffprobe BIN]
 
-1. ffprobe reads the duration and frame rate; clips over ten minutes are refused.
+1. ffprobe reads the duration, frame rate and frame size; clips over ten minutes or with frames over
+   8K (MAX_VIDEO_PIXELS) are refused.
 2. ffmpeg decodes candidates at min(source fps, MAX_CANDIDATES / duration), auto-rotated and scaled to
-   at most MAX_EDGE px on the long edge, as high-quality JPEGs.
+   at most MAX_EDGE px on the long edge, as high-quality JPEGs. S18b (F3): the header may lie, so ffmpeg
+   also stops after MAX_DURATION_S of input or MAX_CANDIDATES frames, and after EXTRACT_TIMEOUT_S, and its
+   decoder refuses any frame over MAX_VIDEO_PIXELS, even one after a mid-clip resolution change.
 3. Each candidate gets a sharpness score (variance of the 4-neighbour Laplacian on a grayscale copy at
    most SCORE_EDGE px wide) and a 64-bit difference hash.
 4. The clip is cut into equal windows and the sharpest candidate of each window is kept; picks far
@@ -26,6 +29,10 @@ import sys
 MAX_DURATION_S = 600  # ten minutes
 MAX_CANDIDATES = 600  # decoded frames scored per clip
 MAX_EDGE = 1920       # long edge of the extracted frames (phones record 4K; alignment uses ≤ 1200)
+MAX_VIDEO_PIXELS = 7680 * 4320  # 8K UHD, the largest frame a phone records
+OVERSIZE_LOG = "exceeds specified max pixel count"  # libavutil's error for a frame over -max_pixels
+PROBE_TIMEOUT_S = 120
+EXTRACT_TIMEOUT_S = 1800  # inside the worker's one-hour stage limit, so the owner reads why
 SCORE_EDGE = 640
 TARGET_FRAMES = 150
 MIN_FRAMES = 100
@@ -44,11 +51,15 @@ class ExtractionError(RuntimeError):
 
 
 def probe(video, ffprobe="ffprobe"):
-    """Returns (duration_s, fps) of the first video stream."""
+    """Returns (duration_s, fps, (width, height)) of the first video stream."""
     command = [ffprobe, "-v", "error", "-select_streams", "v:0",
-               "-show_entries", "stream=avg_frame_rate,r_frame_rate,duration:format=duration",
+               "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,duration:format=duration",
                "-of", "json", str(video)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S,
+                                stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ExtractionError("This video took too long to read. Upload an MP4 or MOV recorded by a phone or camera.") from None
     if result.returncode != 0:
         raise ExtractionError("This video could not be read. Upload an MP4 or MOV recorded by a phone or camera.")
     info = json.loads(result.stdout or "{}")
@@ -76,7 +87,10 @@ def probe(video, ffprobe="ffprobe"):
     duration = seconds(stream.get("duration")) or seconds((info.get("format") or {}).get("duration"))
     if not duration:
         raise ExtractionError("This video has no readable duration.")
-    return duration, fps
+    size = (stream.get("width"), stream.get("height"))
+    if not all(isinstance(side, int) and side > 0 for side in size):
+        raise ExtractionError("This video has no readable frame size.")
+    return duration, fps, size
 
 
 def candidate_fps(duration, fps):
@@ -88,12 +102,23 @@ def extract(video, work, rate, ffmpeg="ffmpeg"):
     work.mkdir(parents=True, exist_ok=True)
     scale = (f"scale=w='min(iw,{MAX_EDGE})':h='min(ih,{MAX_EDGE})'"
              ":force_original_aspect_ratio=decrease:force_divisible_by=2")
-    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
+    # -t reads at most MAX_DURATION_S of input and -frames:v writes at most MAX_CANDIDATES frames, so a
+    # clip whose header understates its length cannot fill the disk. -max_pixels makes the decoder refuse
+    # to allocate a frame over 8K, which ffprobe's first-frame size cannot promise for the whole stream.
+    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-max_pixels", str(MAX_VIDEO_PIXELS), "-t", str(MAX_DURATION_S), "-i", str(video),
                "-map", "0:v:0", "-an", "-vf", f"fps={rate:.6f},{scale}", "-q:v", "2",
-               str(work / "cand_%05d.jpg")]
-    result = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    if result.returncode != 0:
+               "-frames:v", str(MAX_CANDIDATES), str(work / "cand_%05d.jpg")]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=EXTRACT_TIMEOUT_S,
+                                stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ExtractionError(f"Decoding this video took over {EXTRACT_TIMEOUT_S // 60} minutes. "
+                              "Record a 20–90 second clip at 4K or lower.") from None
+    if result.returncode != 0 or OVERSIZE_LOG in result.stderr:
         print(result.stderr[-4000:], file=sys.stderr, flush=True)
+        if OVERSIZE_LOG in result.stderr:  # ffmpeg skips a refused frame and may still exit 0
+            raise ExtractionError("This video has frames larger than 8K. Record at 4K or lower.")
         raise ExtractionError("Frames could not be extracted from this video. Try an MP4 or MOV in H.264 or HEVC.")
     return sorted(work.glob("cand_*.jpg"))
 
@@ -164,9 +189,11 @@ def choose(scores):
 
 
 def run(video, photos, work, report=None, ffmpeg="ffmpeg", ffprobe="ffprobe"):
-    duration, fps = probe(video, ffprobe)
+    duration, fps, (width, height) = probe(video, ffprobe)
     if duration > MAX_DURATION_S:
         raise ExtractionError("This video is longer than ten minutes. Trim it to a slow 20–90 second walk around the subject.")
+    if width * height > MAX_VIDEO_PIXELS:
+        raise ExtractionError(f"This video's frames are {width}×{height}, larger than 8K. Record at 4K or lower.")
     rate = candidate_fps(duration, fps)
     candidates = extract(video, work, rate, ffmpeg)
     if not candidates:

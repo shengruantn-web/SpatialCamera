@@ -13,8 +13,14 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
+import warnings
 
 PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png")
+# S18b (F3): the browser refuses photos over 50 MP before upload (MAX_DECODE_PIXELS in
+# lib/capture-prep/dimensions.ts); a 48 MP phone photo fits. A photo that skipped the browser is
+# refused here from its header, before pycolmap or Brush decodes it.
+MAX_PHOTO_PIXELS = 50_000_000
 EXIF_ORIENTATION = 0x0112
 EXHAUSTIVE_LIMIT = 100
 SEQUENTIAL_OVERLAP = 20
@@ -60,8 +66,54 @@ def needs_exhaustive_retry(matcher, registered, total):
     return sequential_lost_photos(matcher, registered, total) and total <= MAX_EXHAUSTIVE_RETRY
 
 
+class CaptureError(RuntimeError):
+    """A failure the capture's owner can act on. The CLI writes its message to <output>/failure.json,
+    which the worker reports to the API in place of the generic stage failure."""
+
+
+NO_USABLE_PHOTOS = (f"None of the uploaded files is a readable photo of at most "
+                    f"{MAX_PHOTO_PIXELS // 1_000_000} megapixels.")
+
+
 def list_photos(directory):
     return sorted(path for path in directory.iterdir() if path.suffix.lower() in PHOTO_SUFFIXES)
+
+
+def open_photo(path):
+    """Opens a photo from its header alone. Over MAX_PHOTO_PIXELS it raises Image.DecompressionBombError
+    or Image.DecompressionBombWarning before any pixel is decoded; an unreadable file raises OSError."""
+    from PIL import Image
+
+    # Pillow checks the header's size on open: over twice the limit it raises, between the limit and
+    # twice it only warns, so that warning is raised too.
+    Image.MAX_IMAGE_PIXELS = MAX_PHOTO_PIXELS
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        return Image.open(path)
+
+
+def oversize_warning(path, error):
+    return f"Warning: skipping {path.name}; it is larger than {MAX_PHOTO_PIXELS // 1_000_000} megapixels ({error})."
+
+
+def drop_oversized_photos(directory):
+    """Deletes the photos in `directory` over MAX_PHOTO_PIXELS, reading headers only, for a backend whose
+    tools decode every photo whole (ns-process-data). Unreadable files stay for those tools to report.
+    Returns the photos that remain."""
+    from PIL import Image
+
+    kept = []
+    for path in list_photos(directory):
+        try:
+            open_photo(path).close()
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            path.unlink()
+            print(oversize_warning(path, error), flush=True)
+            continue
+        except (OSError, ValueError, SyntaxError):
+            pass
+        kept.append(path)
+    return kept
 
 
 def normalise_photos(source, destination):
@@ -71,8 +123,8 @@ def normalise_photos(source, destination):
     otherwise be matched sideways and skew the camera-up estimate used for gravity.
     Upright photos are linked or copied byte for byte; rotated ones are re-encoded with
     their remaining EXIF (focal length, camera model) kept for COLMAP's intrinsics prior
-    and their chroma subsampling kept. Files Pillow cannot read are skipped with a
-    warning. Returns (rotated, skipped).
+    and their chroma subsampling kept. Files Pillow cannot read, and photos over
+    MAX_PHOTO_PIXELS, are skipped with a warning. Returns (rotated, skipped).
     """
     from PIL import Image, ImageOps, JpegImagePlugin
 
@@ -83,7 +135,7 @@ def normalise_photos(source, destination):
     for path in list_photos(source):
         target = destination / path.name
         try:
-            with Image.open(path) as image:
+            with open_photo(path) as image:
                 exif = image.getexif()
                 upright_already = exif.get(EXIF_ORIENTATION, 1) in (0, 1)
                 if not upright_already:
@@ -104,6 +156,11 @@ def normalise_photos(source, destination):
                     else:
                         upright.save(target, "PNG", **options)
                     rotated += 1
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            target.unlink(missing_ok=True)
+            skipped += 1
+            print(oversize_warning(path, error), flush=True)
+            continue
         except (OSError, ValueError, SyntaxError) as error:  # UnidentifiedImageError is an OSError
             target.unlink(missing_ok=True)
             skipped += 1
@@ -249,7 +306,7 @@ def align(photos, output, max_resolution, threads=None):
     rotated, skipped = normalise_photos(photos, images)
     total = len(list_photos(images))
     if total == 0:
-        raise RuntimeError("None of the uploaded files is a readable photo.")
+        raise CaptureError(NO_USABLE_PHOTOS)
     database = str(output / "database.db")
     sparse = output / "sparse"
     extraction = pycolmap.FeatureExtractionOptions()
@@ -349,7 +406,13 @@ if __name__ == "__main__":
     parser.add_argument("--reuse", type=Path, metavar="CHECKPOINT",
                         help="S13: a restored checkpoint directory (model/*.bin, alignment.json) to undistort from")
     args = parser.parse_args()
-    if args.reuse:
-        reuse(args.photos, args.output, args.reuse, args.max_resolution)
-    else:
-        align(args.photos, args.output, args.max_resolution)
+    try:
+        if args.reuse:
+            reuse(args.photos, args.output, args.reuse, args.max_resolution)
+        else:
+            align(args.photos, args.output, args.max_resolution)
+    except CaptureError as error:
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "failure.json").write_text(json.dumps({"error": str(error)}))
+        print(error, flush=True)
+        sys.exit(3)

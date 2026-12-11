@@ -50,7 +50,7 @@ Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-07, after S0�
 | R3.3 | Apple Silicon backend (pycolmap + Brush) | ✅ end to end on an M1 Pro for photos (S4) and video (S10) |
 | R3.4 | Report real stages: aligning → training → exporting | ✅ |
 | R3.5 | Actionable failure messages; one-click retry | ✅ |
-| R3.6 | Retries reuse completed stages and never discard a finished splat | ✅ a finished splat is never discarded or overwritten (S1, S2: per-attempt keys, atomic publish, upload retry and recovery folder); a retry of the same frames on the same backend reuses the verified alignment checkpoint and skips COLMAP (S13, spec §7.14; about 6 min saved on the 64-photo set). Training is not checkpointed; Nerfstudio reuse tested with mocks only |
+| R3.6 | Retries reuse completed stages and never discard a finished splat | ✅ a published splat is never discarded or overwritten (S1, S2: per-attempt keys, atomic publish, upload retry). Since S18b a splat whose upload fails after every retry is deleted with the job folder unless the worker runs with the debugging flag `--recovery-dir`, because nothing of a capture may stay on the worker after its job; the failed capture can be retried; a retry of the same frames on the same backend reuses the verified alignment checkpoint and skips COLMAP (S13, spec §7.14; about 6 min saved on the 64-photo set). Training is not checkpointed; Nerfstudio reuse tested with mocks only |
 | R3.7 | Fast preview tier (feed-forward) before refined result (ADR-0008) | ✅ on the Mac backend behind `--preview fast` (S11; ADR-0008 amended to pycolmap + a short Brush run, no model weights). No Nerfstudio preview |
 
 ### J4 View
