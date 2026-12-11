@@ -1,12 +1,12 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { test, expect, openStudio, SAMPLE_FIXTURE_SPLATS } from './fixtures';
+import { test, expect, openStudio, SAMPLE_FIXTURE_SPLATS, updateScreenshot } from './fixtures';
 import { FIXTURE_CAPTURE_NAME, FIXTURE_SHARE_TOKEN } from './seed.mjs';
 
 // S21 (spec §7.9): every page a visitor can open passes axe with no serious or critical violation, among
 // them text contrast, control names and landmarks. Moderate and minor findings do not fail the suite.
 const BLOCKING = new Set(['serious', 'critical']);
-const sceneShown = `${SAMPLE_FIXTURE_SPLATS / 1000}k splats`;
+const sceneShown = updateScreenshot ? /\d[\d.,]*[kM]? splats/ : `${SAMPLE_FIXTURE_SPLATS / 1000}k splats`;
 
 async function expectNoBlockingViolations(page: Page, view: string) {
   const { violations } = await new AxeBuilder({ page }).analyze();
