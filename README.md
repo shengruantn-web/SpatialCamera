@@ -108,7 +108,7 @@ Node 22.13+ required (Node 24 recommended).
 
 ```sh
 npm install
-npm run dev -- --hostname 127.0.0.1 --port 3000   # predev applies pending drizzle/ migrations to the local D1 first
+npm run dev -- --host 127.0.0.1 --port 3000   # predev applies pending drizzle/ migrations to the local D1 first
 ```
 
 The Cloudflare development environment persists D1/R2 data under `.wrangler/`. `.dev.vars` supplies Worker bindings locally; `.env.example` documents the same keys. For a fresh checkout create `.dev.vars` with `LOCAL_DEV="true"` and optionally `WORKER_TOKEN="your-strong-random-token"`. The checked-in example token is empty. Never set LOCAL_DEV on a hosted site. Hosted requests require the trusted Sites `oai-authenticated-user-email` header.

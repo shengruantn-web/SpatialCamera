@@ -37,11 +37,12 @@ Where the files are
 
   The converter is sent as two separate files, downloaded only when you add a HEIC photo:
 
-    /assets/libheif-loader-<hash>.js   the Emscripten JavaScript glue, with a licence banner
-                                       at the top, plus a small loader written for SpatialCamera
-    /assets/libheif-<hash>.wasm        the compiled libheif + libde265 WebAssembly binary
+    /_next/static/workers/<id>-<hash>.js   the Emscripten JavaScript glue, with a licence banner
+                                           near the top, plus a small loader written for SpatialCamera
+    /_next/static/libheif-<hash>.wasm      the compiled libheif + libde265 WebAssembly binary
 
-  (<hash> changes from release to release. Your browser's developer tools show the exact names.)
+  (<id> and <hash> can change between releases. The glue file is the one whose banner names
+  libheif; your browser's developer tools show the exact names.)
 
 Replacing the library
 
@@ -56,7 +57,7 @@ Replacing the library
        glue code, so nothing else needs to change.
 
   To use your own build with a deployed copy of SpatialCamera without rebuilding, serve your own
-  libheif.wasm in place of /assets/libheif-<hash>.wasm (for example with a browser override or
+  libheif.wasm in place of /_next/static/libheif-<hash>.wasm (for example with a browser override or
   a local proxy). The loader fetches it by URL.
 
   For questions about these notices, or to ask for a copy of the corresponding source code,

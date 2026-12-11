@@ -3,7 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { applyMigrations } from '../db/migrate.mjs';
 
 const owner = 'share-owner@example.invalid';
@@ -16,7 +16,7 @@ const sha256 = text => createHash('sha256').update(text).digest('hex');
 let script, mf, db, bucket;
 // Mirrors worker/index.ts: /api/* → handleApi; /s/* → handleSharePublic, whose page renderer stands in
 // for the vinext app route (it says which page it rendered and sets a header the handler must override).
-const newMiniflare = bindings => new Miniflare({ modules: true, script, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings });
+const newMiniflare = bindings => new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings }));
 before(async () => {
   const result = await build({ stdin: { contents: `import { handleApi, purgeDeletedCaptures } from "./worker/api.ts";
     import { handleSharePublic, isSharePath, newShareToken } from "./worker/share.ts";

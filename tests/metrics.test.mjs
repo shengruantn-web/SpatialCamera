@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { applyMigrations } from '../db/migrate.mjs';
 
 const MIN = 60_000;
@@ -16,7 +16,7 @@ before(async () => {
   const lib = await build({ entryPoints: ['lib/metrics.ts'], bundle: true, write: false, format: 'esm', platform: 'neutral' });
   metrics = await import(`data:text/javascript;base64,${Buffer.from(lib.outputFiles[0].text).toString('base64')}`);
   const worker = await build({ stdin: { contents: `import {handleApi} from "./worker/api.ts"; export default { fetch: (request, env) => handleApi(request, env) };`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser' });
-  mf = new Miniflare({ modules: true, script: worker.outputFiles[0].text, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'] });
+  mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: worker.outputFiles[0].text, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'] }));
   db = await mf.getD1Database('DB');
   await applyMigrations(db);
 });
