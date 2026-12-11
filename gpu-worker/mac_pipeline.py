@@ -71,8 +71,49 @@ class CaptureError(RuntimeError):
     which the worker reports to the API in place of the generic stage failure."""
 
 
+NO_USABLE_PHOTOS = (f"None of the uploaded files is a readable photo of at most "
+                    f"{MAX_PHOTO_PIXELS // 1_000_000} megapixels.")
+
+
 def list_photos(directory):
     return sorted(path for path in directory.iterdir() if path.suffix.lower() in PHOTO_SUFFIXES)
+
+
+def open_photo(path):
+    """Opens a photo from its header alone. Over MAX_PHOTO_PIXELS it raises Image.DecompressionBombError
+    or Image.DecompressionBombWarning before any pixel is decoded; an unreadable file raises OSError."""
+    from PIL import Image
+
+    # Pillow checks the header's size on open: over twice the limit it raises, between the limit and
+    # twice it only warns, so that warning is raised too.
+    Image.MAX_IMAGE_PIXELS = MAX_PHOTO_PIXELS
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        return Image.open(path)
+
+
+def oversize_warning(path, error):
+    return f"Warning: skipping {path.name}; it is larger than {MAX_PHOTO_PIXELS // 1_000_000} megapixels ({error})."
+
+
+def drop_oversized_photos(directory):
+    """Deletes the photos in `directory` over MAX_PHOTO_PIXELS, reading headers only, for a backend whose
+    tools decode every photo whole (ns-process-data). Unreadable files stay for those tools to report.
+    Returns the photos that remain."""
+    from PIL import Image
+
+    kept = []
+    for path in list_photos(directory):
+        try:
+            open_photo(path).close()
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            path.unlink()
+            print(oversize_warning(path, error), flush=True)
+            continue
+        except (OSError, ValueError, SyntaxError):
+            pass
+        kept.append(path)
+    return kept
 
 
 def normalise_photos(source, destination):
@@ -87,9 +128,6 @@ def normalise_photos(source, destination):
     """
     from PIL import Image, ImageOps, JpegImagePlugin
 
-    # Pillow checks the header's size on open: over twice the limit it raises, between the limit and
-    # twice it only warns, so that warning is raised too (in the loop below).
-    Image.MAX_IMAGE_PIXELS = MAX_PHOTO_PIXELS
     if destination.exists():
         shutil.rmtree(destination)  # a retried job must not inherit stale or skipped frames
     destination.mkdir(parents=True)
@@ -97,10 +135,7 @@ def normalise_photos(source, destination):
     for path in list_photos(source):
         target = destination / path.name
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                image = Image.open(path)
-            with image:
+            with open_photo(path) as image:
                 exif = image.getexif()
                 upright_already = exif.get(EXIF_ORIENTATION, 1) in (0, 1)
                 if not upright_already:
@@ -124,8 +159,7 @@ def normalise_photos(source, destination):
         except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
             target.unlink(missing_ok=True)
             skipped += 1
-            print(f"Warning: skipping {path.name}; it is larger than {MAX_PHOTO_PIXELS // 1_000_000} megapixels "
-                  f"({error}).", flush=True)
+            print(oversize_warning(path, error), flush=True)
             continue
         except (OSError, ValueError, SyntaxError) as error:  # UnidentifiedImageError is an OSError
             target.unlink(missing_ok=True)
@@ -272,8 +306,7 @@ def align(photos, output, max_resolution, threads=None):
     rotated, skipped = normalise_photos(photos, images)
     total = len(list_photos(images))
     if total == 0:
-        raise CaptureError(f"None of the uploaded files is a readable photo of at most "
-                           f"{MAX_PHOTO_PIXELS // 1_000_000} megapixels.")
+        raise CaptureError(NO_USABLE_PHOTOS)
     database = str(output / "database.db")
     sparse = output / "sparse"
     extraction = pycolmap.FeatureExtractionOptions()

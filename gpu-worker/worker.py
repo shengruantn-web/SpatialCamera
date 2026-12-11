@@ -1,5 +1,6 @@
 """Pull-based Gaussian-splat worker: CUDA/Nerfstudio or Apple Silicon/Brush."""
 import argparse
+import fcntl
 import http.client
 import importlib.metadata
 import importlib.util
@@ -36,9 +37,11 @@ PREVIEW_SPLATS = 200000
 PREVIEW_STAGE_TIMEOUT = 900  # per preview step; a slower preview is skipped, never waited on
 # S13 (PRD R3.6, spec §7.14): matches the API's MAX_CHECKPOINT_BYTES and checkpoint.MAX_ARCHIVE_BYTES.
 MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024
-# S18b (F9): a job's working directory is tempdir/spatial-capture-<worker pid>-<random>, so a worker
-# starting up can tell a directory left by a dead worker (SIGKILL, power loss) from a live one's.
+# S18b (F9): a job's working directory is tempdir/spatial-capture-<random>. The job holds an exclusive
+# flock on JOB_LOCK inside it for its whole life, so a worker starting up can tell a directory left by a
+# dead worker (SIGKILL, power loss) from a live one's, whatever process or PID namespace runs either.
 JOB_DIR_PREFIX = "spatial-capture-"
+JOB_LOCK = "job.lock"
 # --recovery-dir is a debugging aid, off by default: it keeps the newest RECOVERY_KEEP PLYs for at
 # most RECOVERY_MAX_AGE_S, and never one whose lease was lost (the capture may have been deleted).
 RECOVERY_KEEP = 10
@@ -54,7 +57,11 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 
 # Its own opener, never install_opener(): setup_mac.py downloads a release that does redirect.
-OPENER = urllib.request.build_opener(_RefuseRedirects)
+# Proxies only for https, which tunnels through CONNECT and stays encrypted end to end. An http_proxy would
+# receive a plain-http request whole, bearer token included, even one meant for 127.0.0.1.
+OPENER = urllib.request.build_opener(
+    _RefuseRedirects,
+    urllib.request.ProxyHandler({scheme: url for scheme, url in urllib.request.getproxies().items() if scheme == "https"}))
 
 
 def urlopen(request, timeout):
@@ -94,48 +101,68 @@ def stage_message(report):
         return None
 
 
-def process_alive(pid):
+def lock_job_dir(root):
+    """Takes the job's lock on root/JOB_LOCK and returns its descriptor; the lock lasts until it is closed.
+    The file is locked under a staging name first, so no sweep ever finds it unlocked."""
+    staging = root / f"{JOB_LOCK}.new"
+    descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:  # another user's process
-        return True
-    return True
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        os.rename(staging, root / JOB_LOCK)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def sweep_abandoned_job_dirs(directory):
     """S18b (F9): removes job directories whose worker died without cleaning up (SIGKILL, power loss),
-    with the photos, video and results in them. Directories of a live worker are left alone."""
+    with the photos, video and results in them: those whose lock nobody holds. A directory without a
+    lock file is not one this worker made, and is left alone."""
     for path in Path(directory).glob(f"{JOB_DIR_PREFIX}*"):
-        pid = path.name[len(JOB_DIR_PREFIX):].partition("-")[0]
-        if not pid.isdigit() or path.is_symlink() or not path.is_dir() or process_alive(int(pid)):
+        if path.is_symlink() or not path.is_dir():
             continue
-        shutil.rmtree(path, ignore_errors=True)
-        print(f"Removed {path}, left by a worker that stopped mid-job.", flush=True)
+        try:
+            descriptor = os.open(path / JOB_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # a live job holds it
+            continue
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+            print(f"Removed {path}, left by a worker that stopped mid-job.", flush=True)
+        finally:
+            os.close(descriptor)
+
+
+def load_sibling(name):
+    """A sibling module of this file, loaded by path so it works however this file is imported."""
+    key = f"spatial_camera_{name}"
+    module = sys.modules.get(key)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(f"{name}.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[key] = module
+    return module
 
 
 def load_spz():
-    """The sibling spz.py converter, loaded by path so it works however this file is imported.
-    It needs numpy (both worker hosts have it); any import failure means PLY-only delivery."""
-    module = sys.modules.get("spatial_camera_spz")
-    if module is None:
-        spec = importlib.util.spec_from_file_location("spatial_camera_spz", Path(__file__).with_name("spz.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules["spatial_camera_spz"] = module
-    return module
+    """The spz.py converter. It needs numpy (both worker hosts have it); any import failure means PLY-only delivery."""
+    return load_sibling("spz")
 
 
 def load_checkpoint():
-    """The sibling checkpoint.py (S13), loaded by path like spz.py. Standard library only."""
-    module = sys.modules.get("spatial_camera_checkpoint")
-    if module is None:
-        spec = importlib.util.spec_from_file_location("spatial_camera_checkpoint", Path(__file__).with_name("checkpoint.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules["spatial_camera_checkpoint"] = module
-    return module
+    """checkpoint.py (S13). Standard library only."""
+    return load_sibling("checkpoint")
+
+
+def load_mac_pipeline():
+    """mac_pipeline.py, for its photo-size rule. Its top level is standard library only; pycolmap and
+    Pillow load inside the functions that use them."""
+    return load_sibling("mac_pipeline")
 
 
 def validate_ply(path):
@@ -689,14 +716,19 @@ class Worker:
             raise RuntimeError("the regenerated transforms.json differs from the saved one")
 
     def prune_recovery(self):
+        """Runs on every poll, so a copy expires on an idle worker too. Never raises: a folder it
+        cannot prune must not stop the worker from claiming jobs."""
         if self.recovery_dir is None or not self.recovery_dir.is_dir():
             return
-        files = sorted((path for path in self.recovery_dir.glob("*.ply") if path.is_file()),
-                       key=lambda path: path.stat().st_mtime_ns, reverse=True)
-        expired = time.time() - RECOVERY_MAX_AGE_S
-        for index, path in enumerate(files):
-            if index >= RECOVERY_KEEP or path.stat().st_mtime < expired:
-                path.unlink()
+        try:
+            files = sorted((path for path in self.recovery_dir.glob("*.ply") if path.is_file()),
+                           key=lambda path: path.stat().st_mtime_ns, reverse=True)
+            expired = time.time() - RECOVERY_MAX_AGE_S
+            for index, path in enumerate(files):
+                if index >= RECOVERY_KEEP or path.stat().st_mtime < expired:
+                    path.unlink()
+        except OSError as exc:
+            print(f"Could not prune {self.recovery_dir} ({type(exc).__name__}).", flush=True)
 
     def recover_result(self, job_id, path):
         self.recovery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -706,6 +738,7 @@ class Worker:
         destination.chmod(0o600)
         print(f"Capture {job_id}: recovered result PLY: {destination}", flush=True)
         self.prune_recovery()
+        return destination
 
     def run(self, command, log_path, stage, lease_lost, timeout=7200,
             poll_interval=2, terminate_timeout=10, *, cwd=None):
@@ -808,14 +841,16 @@ class Worker:
             self.run(command, log_path, stage, lease_lost, **kwargs)
 
         thread = threading.Thread(target=heartbeat, daemon=True)
-        root = None
+        root = job_lock = None
         uploaded = False
         validated_result = None
+        recovered = None
         thread.start()
         try:
             try:
-                directory = tempfile.mkdtemp(prefix=f"{JOB_DIR_PREFIX}{os.getpid()}-")
+                directory = tempfile.mkdtemp(prefix=JOB_DIR_PREFIX)
                 root = Path(directory).resolve()
+                job_lock = lock_job_dir(root)
                 photos = root / "photos"
                 photos.mkdir()
                 if video:
@@ -830,6 +865,12 @@ class Worker:
                     if self.backend == "brush":
                         self.make_preview(job_id, lease, root, photos, run, lease_lost)
                     status("aligning")
+                if self.backend != "brush":
+                    # S18b (F3): ns-process-data decodes every photo whole, so the 50 MP rule mac_pipeline.py
+                    # applies for Brush runs here, from headers, before the checkpoint digest or COLMAP reads them.
+                    pipeline = load_mac_pipeline()
+                    if not pipeline.drop_oversized_photos(photos):
+                        raise RuntimeError(pipeline.NO_USABLE_PHOTOS)
                 dataset, outputs, exported = root / "dataset", root / "outputs", root / "export"
                 # S13 (spec §7.14): a verified checkpoint of these exact frames replaces COLMAP. The stage is
                 # still `aligning` (ADR-0005), and any problem with it means a full alignment instead.
@@ -924,29 +965,39 @@ class Worker:
                         # owner deleted the capture, and then nothing of it may stay on this machine.
                         if (validated_result is not None and not uploaded and self.recovery_dir is not None
                                 and not lease_lost.is_set()):
-                            self.recover_result(job_id, validated_result)
+                            recovered = self.recover_result(job_id, validated_result)
                     except OSError as exc:
                         print(f"Capture {job_id}: could not recover result PLY ({type(exc).__name__}).", flush=True)
                     finally:
                         shutil.rmtree(root, ignore_errors=True)
                         if root.exists():
                             print(f"Capture {job_id}: could not remove working directory {root}.", flush=True)
+                        if job_lock is not None:
+                            os.close(job_lock)
         except Exception as exc:
             message = str(exc) if isinstance(exc, RuntimeError) else "Processing could not finish. Check the GPU worker and retry your capture."
             try:
                 status("failed", message)
-            except Exception:
+            except Exception as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                    if error.code in (401, 403, 409):
+                        lease_lost.set()
                 print("Could not report failure; the server will expire the job lease.", flush=True)
+            if recovered is not None and lease_lost.is_set():
+                # S18b (F9): the lease was lost after the PLY was recovered; the capture may be deleted.
+                recovered.unlink(missing_ok=True)
+                print(f"Capture {job_id}: removed the recovered result PLY; the job lease was lost.", flush=True)
             print(f"Capture {job_id} failed: {message}", flush=True)
         finally:
             stop.set()
 
     def serve(self, once=False):
         sweep_abandoned_job_dirs(tempfile.gettempdir())
-        self.prune_recovery()
         print(f"Worker started ({self.backend}). Waiting for queued captures.", flush=True)
         while True:
             try:
+                self.prune_recovery()  # S18b (F9)
                 result = self.request("claim", "POST", {"preview": True} if self.preview == "fast" else {})
                 if result.get("job"):
                     print(f"Claimed capture {result['job']['id']}", flush=True)
