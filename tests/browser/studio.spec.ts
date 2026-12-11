@@ -1,4 +1,4 @@
-import { test, expect, openStudio, SAMPLE_SCENE_URL, SAMPLE_FIXTURE_SPLATS, syntheticPly, updateScreenshot } from './fixtures';
+import { test, expect, openStudio, choosePhotos, SAMPLE_SCENE_URL, SAMPLE_FIXTURE_SPLATS, syntheticPly, updateScreenshot } from './fixtures';
 
 test('studio, viewer, guide, photo selection, and mobile layout', async ({ page, network }) => {
   test.setTimeout(120_000);
@@ -28,12 +28,7 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page,
   }
   // Only UPDATE_SCREENSHOT=1 (real sample and fonts) replaces the tracked canonical preview.
   await page.screenshot({ path: updateScreenshot ? 'public/screenshot.jpeg' : 'test-results/desktop.jpeg', type: 'jpeg', quality: 90 });
-  const png = Buffer.from(await page.evaluate(() => {
-    const canvas = document.createElement('canvas'); canvas.width = 32; canvas.height = 32;
-    const context = canvas.getContext('2d')!; context.fillStyle = '#74856a'; context.fillRect(0, 0, 32, 32);
-    return canvas.toDataURL('image/png').split(',')[1];
-  }), 'base64');
-  await page.getByLabel('Choose capture photos').setInputFiles(Array.from({ length: 12 }, (_, i) => ({ name: `fixture-${i}.png`, mimeType: 'image/png', buffer: png })));
+  await choosePhotos(page);
   await expect(page.getByText('12 photos', { exact: false }).first()).toBeVisible();
   await page.getByLabel('Name your capture').fill('Test capture');
   await expect(page.getByRole('button', { name: 'Create 3D splat' })).toBeEnabled();

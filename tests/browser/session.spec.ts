@@ -1,6 +1,6 @@
-import { test, expect } from './fixtures';
+import { test, expect, openStudio, choosePhotos } from './fixtures';
 
-// S22: a missing or expired session, as the API (401) or the sign-in gateway in front of it answers.
+// S22: a session that expires while the Studio is open, as the API (401) or the sign-in gateway in front of it answers.
 const answers = {
   'the API answers 401': { status: 401, json: { error: 'Sign in to access your captures.' } },
   'the gateway serves its sign-in page': { status: 200, contentType: 'text/html', body: '<!doctype html><title>Sign in</title><h1>Sign in</h1>' },
@@ -8,16 +8,27 @@ const answers = {
 };
 for (const [answer, fulfill] of Object.entries(answers)) {
   test(`signed out (${answer}): the Studio offers sign-in and stops retrying`, async ({ page }) => {
+    let expired = false;
     let polls = 0;
     await page.route(url => url.pathname === '/api/captures' || url.pathname === '/api/health', route => {
-      if (new URL(route.request().url()).pathname === '/api/captures') polls++;
-      return route.fulfill(fulfill);
+      const captures = new URL(route.request().url()).pathname === '/api/captures';
+      if (captures) polls++;
+      if (expired) return route.fulfill(fulfill);
+      return route.fulfill({ json: captures ? { captures: [] } : { processor: true } });
     });
-    await page.goto('/');
+    await openStudio(page);
+    await choosePhotos(page);
+    await page.getByLabel('Name your capture').fill('Test capture');
+    const create = page.getByRole('button', { name: 'Create 3D splat' });
+    await expect(create).toBeEnabled();
+
+    expired = true;
+    // Coming back to the tab polls at once, so the expired session shows without waiting for the idle poll.
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     const notice = page.getByRole('alert').filter({ hasText: 'signed out' });
     await expect(notice).toHaveText('You’re signed out. Sign in to see your captures.Sign in');
     await expect(notice.getByRole('button', { name: 'Try again' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Create 3D splat' })).toBeDisabled();
+    await expect(create).toBeDisabled();
     const seen = polls;
     await page.waitForTimeout(3000);
     expect(polls, 'no fast retries while signed out').toBe(seen);
