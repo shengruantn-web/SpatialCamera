@@ -152,7 +152,7 @@ The runner claims one job at a time, downloads photos, runs `ns-process-data ima
 
 ### Apple Silicon (local)
 
-On an Apple Silicon Mac (Python 3.10+), the `brush` backend replaces Nerfstudio with CPU COLMAP (pycolmap) and the Metal-based Brush trainer. Nothing leaves the machine.
+On an Apple Silicon Mac (Python 3.12+, which the pinned numpy needs), the `brush` backend replaces Nerfstudio with CPU COLMAP (pycolmap) and the Metal-based Brush trainer. Nothing leaves the machine.
 
 ```sh
 npm run setup:mac             # .local/venv (pycolmap, Pillow), pinned Brush v0.3.0, WORKER_TOKEN in .dev.vars

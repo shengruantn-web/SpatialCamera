@@ -176,5 +176,20 @@ class ConfigureTokenTest(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["token-fixture"])
 
 
+class MainTest(unittest.TestCase):
+    def test_python_too_old_for_the_pinned_packages_stops_before_installing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory, "local")
+            with mock.patch.object(setup.platform, "system", return_value="Darwin"), \
+                    mock.patch.object(setup.platform, "machine", return_value="arm64"), \
+                    mock.patch.object(setup.sys, "version_info", (3, 11, 9)), \
+                    mock.patch.object(setup, "LOCAL", local), \
+                    mock.patch.object(setup.subprocess, "run") as run:
+                with self.assertRaisesRegex(SystemExit, "Use Python 3.12 or newer"):
+                    setup.main()
+            run.assert_not_called()
+            self.assertFalse(local.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
