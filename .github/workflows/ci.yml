@@ -34,6 +34,8 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      # public/third-party-notices.txt must list what this build shipped (npm run notices rewrites it).
+      - run: npm run notices:check
 
   # Playwright against the dev server (`npm run dev`, which first applies the D1 migrations to a fresh
   # local database). The tests serve the sample scene and fonts themselves and fail on any other request

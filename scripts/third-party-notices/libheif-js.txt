@@ -1,0 +1,57 @@
+HEIC/HEIF photo converter (runs in your browser only)
+-----------------------------------------------------
+
+When you add HEIC or HEIF photos (the iPhone default), the page downloads a converter that turns
+them into JPEG on your device before upload. The converter is made of:
+
+  * libheif 1.23.5
+    Copyright (c) struktur AG, Dirk Farin and the libheif contributors.
+    Licence: LGPL-3.0 (see the full text below).
+    Source:  https://github.com/strukturag/libheif/releases/tag/v1.23.5
+             (git commit 413e2a87e6a70b3eccc3a3adc5801179dd2d9e00)
+
+  * libde265 1.0.15 (the HEVC decoder used by libheif)
+    Copyright (c) struktur AG, Dirk Farin and the libde265 contributors.
+    Licence: LGPL-3.0 (see the full text below).
+    Source:  https://github.com/strukturag/libde265/releases/download/v1.0.15/libde265-1.0.15.tar.gz
+
+  * libheif-js 1.23.5 (the Emscripten/WebAssembly build of the two libraries above)
+    Copyright (c) Kiril Vatev.
+    Licence: LGPL-3.0.
+    Source:  https://github.com/catdad-experiments/libheif-js/tree/1.23.5
+             (git commit d8ec4bc3bc5bf8055975577bccbbc7e1d7313c2d)
+    Package: https://registry.npmjs.org/libheif-js/-/libheif-js-1.23.5.tgz
+    Build:   https://github.com/catdad-experiments/libheif-emscripten/releases/tag/v1.23.5
+
+SpatialCamera uses these libraries unmodified. No other codecs (for example AV1/AVIF or JPEG 2000)
+are included in this build.
+
+Where the files are
+
+  The converter is sent as two separate files, downloaded only when you add a HEIC photo:
+
+    /_next/static/workers/<id>-<hash>.js   the Emscripten JavaScript glue, with a licence banner
+                                           near the top, plus a small loader written for SpatialCamera
+    /_next/static/libheif-<hash>.wasm      the compiled libheif + libde265 WebAssembly binary
+
+  (<id> and <hash> can change between releases. The glue file is the one whose banner names
+  libheif; your browser's developer tools show the exact names.)
+
+Replacing the library
+
+  The LGPL lets you run SpatialCamera with a modified or newer version of these libraries:
+
+    1. Get the SpatialCamera source code and install its dependencies (npm install).
+    2. Replace node_modules/libheif-js/libheif-wasm/libheif.js and libheif.wasm with your own
+       Emscripten build of libheif (any build that exposes the same libheif-js API), or install
+       another version with npm install libheif-js@<version>.
+    3. Run npm run build. The build writes your library to the two files listed above; the
+       loader (lib/capture-prep/libheif-loader.ts) fetches the .wasm file and passes it to the
+       glue code, so nothing else needs to change.
+
+  To use your own build with a deployed copy of SpatialCamera without rebuilding, serve your own
+  libheif.wasm in place of /_next/static/libheif-<hash>.wasm (for example with a browser override or
+  a local proxy). The loader fetches it by URL.
+
+  For questions about these notices, or to ask for a copy of the corresponding source code,
+  contact the operator of this SpatialCamera site.

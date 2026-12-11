@@ -14,6 +14,8 @@ import SharePanel from "./SharePanel"; // S8 share links
 import CameraEntry from "./CameraEntry"; // S9 phone camera
 import { VideoPanel } from "./VideoUpload"; // S10 video captures
 import CaptureStats from "./CaptureStats"; // S15 capture metrics
+import { withoutLocation } from "../lib/capture-prep/location"; // S19 privacy
+import SiteFooter from "./SiteFooter"; // S19 legal pages
 
 const sample: SceneSource = { url: "https://sparkjs.dev/assets/splats/butterfly.spz", name: "The butterfly", sample: true };
 type Selected = { file: File; url: string };
@@ -145,11 +147,14 @@ export default function Studio() {
         if (live.length >= MAX_IMAGES || live.reduce((sum, x) => sum + x.file.size, 0) + file.size > MAX_TOTAL_BYTES) { errors.push("Limit: 200 photos and 1 GB per capture."); break; }
         if (!["image/jpeg", "image/png"].includes(file.type)) { errors.push("Only JPG, PNG and HEIC photos are supported."); continue; }
         if (file.size > MAX_IMAGE_BYTES || file.size === 0) { errors.push("Each photo must be between 1 byte and 20 MB."); continue; }
-        let readable = true;
-        try { const bitmap = await createImageBitmap(file); bitmap.close(); } catch { readable = false; }
+        let readable = true, clean = file;
+        try {
+          clean = await withoutLocation(file); // S19: a JPEG loses its location here; same size, so a resumed upload still matches
+          const bitmap = await createImageBitmap(clean); bitmap.close();
+        } catch { readable = false; }
         if (ticket.signal.aborted) break; // S6 review item 2: Clear won while this photo was read
         if (!readable) { errors.push(`Could not read ${file.name}. Choose a valid image.`); continue; }
-        accepted.push({ file, url: URL.createObjectURL(file) });
+        accepted.push({ file: clean, url: URL.createObjectURL(clean) });
       }
       if (ticket.signal.aborted) { accepted.forEach(item => URL.revokeObjectURL(item.url)); return; }
       // Dedupe again against the state React actually holds (covers anything added since the last read).
@@ -363,7 +368,7 @@ export default function Studio() {
             </div>
           </div>;
         })}</div>}{captures.length > 0 && <CaptureStats captures={captures} /> /* S15 */}</section>}
-      <footer><span><Scan size={14} /> CAPTURE SOMETHING REAL.</span><span>Photos in. A little world out.<span className="footer-dot">·</span>Spatial Camera Lab<span className="footer-dot">·</span><a href="/third-party-notices.txt">Open-source notices</a>{/* S6: LGPL notice for the HEIC decoder */}</span></footer>
+      <SiteFooter />
     </main>
     <dialog ref={guideRef} onCancel={() => setGuide(false)} onClick={e => { if (e.target === e.currentTarget) setGuide(false); }}><div className="guide"><button className="dialog-close icon-button" aria-label="Close capture guide" onClick={() => setGuide(false)}><X size={20} /></button><div className="eyebrow">A BETTER CAPTURE, A BETTER WORLD</div><h2>Take the long way <em>around.</em></h2><p>A good splat starts with photos that tell the whole story.</p><div className="guide-steps">{[
       { icon: Footprints, title: "Move around, not just left and right.", text: "Walk an arc around an object or slowly through a small space. Changing your position reveals depth; rotating from one spot does not." },

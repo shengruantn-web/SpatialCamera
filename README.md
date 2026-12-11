@@ -6,6 +6,7 @@ A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the 
 
 - JPG/PNG validation, previews, duplicate selection filtering, and upload progress. Photos upload four at a time, and a failed photo is retried on network errors and 5xx before the upload stops.
 - HEIC/HEIF photos (the iPhone default) are converted to JPEG in the browser before upload. See "Capture preparation" below.
+- Location is removed from JPEG photos in the browser before upload (S19). Orientation, focal length, make and model stay. See "Capture preparation" below.
 - Phone camera capture (S9): on touch devices, **Take photos** opens a full-screen guided camera (shot counter against the 12 minimum and a 40+ goal, a faded ghost of the last photo for overlap, undo), and **Camera app** opens the system camera; every photo joins the same selection. See "Camera capture" below.
 - Warn-only checks before upload: blurry or low-detail photos, near-duplicates, possible gaps between neighbouring photos, and fewer than 30 usable photos.
 - Persistent capture manifests in D1, image/result storage in R2, and owner-scoped APIs.
@@ -17,6 +18,7 @@ A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the 
 - Status polling backs off from 2 s to 20 s while nothing changes, resets on any change or action, and stops once no capture is processing.
 - Read-only share links and embeds for finished captures (S8). See "Sharing" below.
 - Your capture stats (S15): the library shows your success rate, time to a refined result, alignment ratio and delivered size next to the PRD targets. See "Capture stats" below.
+- Privacy and Terms pages, and a footer linking them with the third-party notices (S19). See "Privacy, terms and notices" below.
 - Local PLY/SPZ/SPLAT/KSPLAT viewing without uploading the file.
 - A separately attributed Spark sample scene. The sample is not a reconstruction of uploaded photos.
 
@@ -33,6 +35,12 @@ Photos are prepared in the browser, in Web Workers, as soon as they are added. T
   - A photo that would exceed 20 MB is re-encoded at lower quality, then a smaller size.
   - Each file shows its status. A file that fails shows the reason and what to do; the other files continue.
   - Camera EXIF is carried into the converted JPEG: make, model, focal length (and its 35 mm equivalent) and capture time, with Orientation = 1 because the pixels are already upright. COLMAP uses the focal length as its starting guess. **Location (GPS) is never carried**, for privacy, and neither are other tags.
+- **Location** is removed from every JPEG when it is added, before any upload (S19, spec [§8.1](docs/specs/capture-pipeline.md)).
+  - The Exif GPS block is removed, in the main image, its thumbnail and any secondary images such as gain maps. Orientation, focal length, make, model and capture time stay.
+  - An XMP or Photoshop/IPTC block that names coordinates or a place is blanked whole.
+  - Bytes are overwritten in place, so the photo keeps its size and a resumed upload still matches it. A photo without location is uploaded unchanged.
+  - PNG photos and videos are uploaded as they are; their location metadata is not removed.
+  - The code is in `lib/capture-prep/location.ts`.
 - **Checks** only warn; they never block an upload.
   - Blur uses the variance of the Laplacian on a 512 px grayscale copy.
   - Near-duplicates use a 64-bit difference hash; every photo in a group is within Hamming distance 6 of every other (no chaining).
@@ -75,7 +83,7 @@ Open **Share** under a finished capture to create a read-only link (ADR-0010, sp
 
 Deploy notes for sharing:
 
-- The hosting gateway must let anonymous requests reach `/s/*` **only**. `/api/*` and the owner pages stay behind sign-in.
+- The hosting gateway must let anonymous requests reach these paths **only**: `/s/*`, `/privacy`, `/terms`, `/third-party-notices.txt`, `/_next/static/*` (the scripts and styles the share and legal pages load) and `/favicon.svg`. `/api/*` and the owner pages, `/` included, stay behind sign-in.
 - The gateway must strip or overwrite `oai-authenticated-user-email` on every request, anonymous `/s/*` requests included, so no visitor can send their own.
 - The gateway must forward the real client IP as `CF-Connecting-IP`. If it sends its own address, all visitors share one rate-limit budget.
 - `vite.config.ts` declares a [Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) binding, `SHARE_LIMITER` (120 requests per 60 s per client IP), and the build writes it into `dist/server/wrangler.json`. Its counts are shared across isolates in each Cloudflare location. `namespace_id` must be a positive integer that no other limiter in the account uses; change `1001` if it clashes. To set it by hand in a `wrangler.toml` instead:
@@ -101,6 +109,12 @@ Under **My captures**, "Your capture stats" compares your own captures with the 
 | Delivered size | < 15 MB median | the SPZ the viewer loads, or the PLY when there is no SPZ |
 
 It also shows how long the aligning and training stages take (no target). A figure is only judged once it has 5 samples, and until 5 captures have finished the panel shows only how many have. Each capture counts once, with its latest attempt, and deleted captures drop out. The stats come from your latest 1000 captures; `?days=1…365` narrows the window. Time to a first preview is not measured yet.
+
+## Privacy, terms and notices
+
+- `/privacy` and `/terms` (S19) describe what the code does: what is stored, which outside services a page loads, how long data stays and how share links work. Facts only the operator knows, such as the legal entity, contact email, jurisdiction, retention period and minimum age, are highlighted `[OWNER: …]` placeholders. Fill every one in before launch. The pages need no sign-in; the Studio and both pages link them in the footer.
+- `public/third-party-notices.txt` lists every npm package the build ships to the browser, with each full licence text and its copyright lines, plus the libheif-js LGPL-3.0 section with its source offer. `npm run notices` builds and rewrites it. `npm run notices:check`, after `npm run build`, fails when the committed file is out of date; CI runs it. The libheif-js section is hand-written in `scripts/third-party-notices/libheif-js.txt` for version 1.23.5, and the script refuses another version until that text is checked.
+- **Takedown.** To revoke a share link someone reported, run `npm run takedown -- <share URL or token>`. It hashes the token as `worker/share.ts` does, sets `revoked_at` through `wrangler d1 execute`, and prints the link's capture, creation time and views. It works on the local dev database (`.wrangler/state`) unless you add `--remote`, which changes production D1 and needs Cloudflare credentials (`wrangler login` or `CLOUDFLARE_API_TOKEN`). With `--remote`, `--database <name>` names another database than `site-creator-d1`. It exits 0 when the link is revoked or already was, 1 when no link has that token or the command fails, and 2 on a usage error. Nothing is deleted: the owner still sees the revoked link in the Share panel.
 
 ## Local development
 
