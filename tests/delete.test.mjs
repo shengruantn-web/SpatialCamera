@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { applyMigrations } from '../db/migrate.mjs';
+import { splatPly } from './fixtures/splat-ply.mjs';
 
 let mf;
 const token = 'isolated-test-worker-token-not-for-production';
@@ -72,8 +73,7 @@ before(async () => {
 });
 after(async () => { await mf?.dispose(); });
 
-const properties = ['x','y','z','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3','f_dc_0','f_dc_1','f_dc_2'];
-const splat = (x = 0) => Buffer.from(`ply\nformat ascii 1.0\nelement vertex 1\n${properties.map(p => `property float ${p}\n`).join('')}end_header\n${x} 0 0 1 -2 -2 -2 1 0 0 0 0 0 0\n`);
+const splat = splatPly; // S18a: a valid binary Gaussian PLY
 const settle = () => new Promise(resolve => setTimeout(resolve, 400));
 const cron = async () => (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
 const purgeRun = async page => (await mf.dispatchFetch(`http://localhost/__test/purge?page=${page}`)).json();

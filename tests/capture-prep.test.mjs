@@ -468,6 +468,19 @@ test('WorkerPool: tells a worker that never loaded from one that crashed, and dr
 });
 
 // ── review round 3 ──────────────────────────────────────────────────────────────────────────
+// S18a (audit F11): conversion reads the whole HEIC into memory, so the source size is capped before any
+// byte is read (the worker checks it first, and the Studio refuses the file with this message).
+test('HEIC sources over 64 MB are refused before conversion', () => {
+  assert.equal(m.MAX_HEIC_SOURCE_BYTES, 64 * 1024 * 1024);
+  assert.equal(m.heicTooLarge({ size: 12 * 1024 * 1024 }), false, 'a 48 MP iPhone HEIC');
+  assert.equal(m.heicTooLarge({ size: m.MAX_HEIC_SOURCE_BYTES }), false);
+  assert.equal(m.heicTooLarge({ size: m.MAX_HEIC_SOURCE_BYTES + 1 }), true);
+  assert.equal(m.HEIC_TOO_LARGE, 'Not converted: this HEIC file is over 64 MB. Export it as a JPEG and add it again.');
+  const worker = readFileSync('lib/capture-prep/heic.worker.ts', 'utf8');
+  const guard = worker.indexOf('if (heicTooLarge(file)) throw new ConversionError(HEIC_TOO_LARGE)');
+  assert.ok(guard > 0 && guard < worker.indexOf('await file.slice('), 'the worker refuses before reading the file');
+});
+
 test('heicOverLimit: only HEICs that will actually be added use slots', () => {
   // JPEGs (null) never use a HEIC slot; with 2 slots, the third distinct HEIC is over.
   assert.deepEqual(m.heicOverLimit([null, null, 'a', null, 'b', 'c'], 2, new Set()), [false, false, false, false, false, true]);

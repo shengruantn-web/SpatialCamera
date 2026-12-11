@@ -1,8 +1,10 @@
 import {
-  isGaussianPly, isGzip, isImage, parseSpzHeader, parseWorkerMetrics, validateManifest, validateName, MAX_IMAGE_BYTES, MAX_PLY_BYTES, MAX_SPZ_BYTES,
+  isGzip, parsePlyHeader, photoSize /* S18a */, parseSpzHeader, parseWorkerMetrics, validateManifest, validateName, MAX_IMAGE_BYTES, MAX_PLY_BYTES, MAX_SPZ_BYTES,
   MAX_LOD_BYTES, MAX_LOD_POINTS, MAX_SPLAT_POINTS, // S12
   isVideo, validateVideoManifest, videoPartBytes, videoParts, VIDEO_PART_BYTES, VIDEO_TYPES,
+  MAX_ACTIVE_CAPTURES, MAX_OWNER_STORAGE_BYTES, // S18a
 } from "../lib/validation";
+import { MAX_DECODE_PIXELS, megapixels, withinDecodeLimit } from "../lib/capture-prep/dimensions"; // S18a
 import { handleOwnerShares } from "./share"; // S8
 import { handleMetrics } from "./metrics"; // S15
 
@@ -26,6 +28,23 @@ type ImageRow = { id: string; name: string; bytes: number; mime: string; uploade
 // S11 (ADR-0008): `previewing` comes first, and only for a worker that asked for it at claim.
 const active = ["previewing", "aligning", "training", "exporting"];
 const ACTIVE_SQL = active.map(status => `'${status}'`).join(",");
+// ---- S18a (spec §7.16): per-owner quotas ------------------------------------------------------------
+// Both read the owner as ?1. They run inside the statement that creates (or resubmits) a capture, so two
+// concurrent requests cannot both pass a check only one of them fits.
+const OWNER_ACTIVE = `(SELECT COUNT(*) FROM captures WHERE owner=?1 AND status IN ('uploading','queued',${ACTIVE_SQL}))`;
+/** Declared photo and video bytes (a video until it is dropped after processing) plus every stored result. */
+const OWNER_STORED = `(SELECT COALESCE(SUM(COALESCE(result_bytes,0)+COALESCE(spz_bytes,0)+COALESCE(lod_bytes,0)+COALESCE(preview_bytes,0)+COALESCE(checkpoint_bytes,0)
+  +CASE WHEN video_key IS NOT NULL OR status='uploading' THEN COALESCE(video_bytes,0) ELSE 0 END
+  +(SELECT COALESCE(SUM(bytes),0) FROM images WHERE capture_id=captures.id)),0) FROM captures WHERE owner=?1 AND status!='deleting')`;
+const TOO_MANY_ACTIVE = `You already have ${MAX_ACTIVE_CAPTURES} captures uploading or processing. Wait for one to finish, or delete one that is still uploading, then try again.`;
+const GIB = 1024 * 1024 * 1024;
+/** Which quota refused a create: called after the guarded INSERT changed nothing. */
+async function refuseOverQuota(db: D1Database, owner: string): Promise<never> {
+  const usage = await db.prepare(`SELECT ${OWNER_ACTIVE} AS active,${OWNER_STORED} AS stored`).bind(owner).first<{ active: number; stored: number }>();
+  if ((usage?.active ?? 0) >= MAX_ACTIVE_CAPTURES) fail(TOO_MANY_ACTIVE, 409);
+  fail(`This capture would take your storage past ${MAX_OWNER_STORAGE_BYTES / GIB} GB (${((usage?.stored ?? 0) / GIB).toFixed(1)} GB used). Delete captures you no longer need, then try again.`, 409);
+}
+// ---- end S18a ---------------------------------------------------------------------------------------
 /** A job whose `updated_at` is older than this in an active state has lost its lease (spec §1). */
 export const LEASE_TTL_MS = 10 * 60_000;
 // Transient upload/storage failures are 503 so clients retry; 400 means the payload itself is wrong.
@@ -364,7 +383,8 @@ async function committing<T>(bucket: R2Bucket, key: string, commit: () => Promis
 // ---- end S7 ---------------------------------------------------------------------------------------
 const imageKey = (captureId: string, image: ImageRow) => image.object_key ?? `${captureId}/images/${image.id}`;
 
-async function boundedBody(request: Request, max: number) {
+/** The whole body, read as it streams and refused (413) once it passes `max`, before more is buffered. */
+export async function boundedBody(request: Request, max: number) {
   if (Number(request.headers.get("content-length") || 0) > max) fail("File is too large.", 413);
   const reader = request.body?.getReader();
   if (!reader) fail("An upload is required.");
@@ -382,6 +402,8 @@ async function boundedBody(request: Request, max: number) {
   for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
   return result;
 }
+/** S18a: a claim body is `{}` or `{ "preview": true }`. */
+const CLAIM_BODY_BYTES = 4096;
 async function readJson(request: Request) {
   try { return JSON.parse(new TextDecoder().decode(await boundedBody(request, 128 * 1024))); }
   catch (error) { if (error instanceof ApiError) throw error; fail("Invalid JSON."); }
@@ -396,8 +418,13 @@ type SplatFormat = {
 const HEADER_ONLY: SplatCheck = { write: async () => true, end: async () => true, abort: () => {} };
 const PLY: SplatFormat = {
   label: "PLY", max: MAX_PLY_BYTES, contentType: "application/octet-stream",
-  invalid: "Expected a Gaussian-splat PLY with scale, rotation, opacity and color properties.",
-  inspect: prefix => isGaussianPly(new TextDecoder().decode(prefix.subarray(0, 16384))) ? HEADER_ONLY : null,
+  invalid: "Expected a binary little-endian Gaussian-splat PLY with scale, rotation, opacity and color properties, exactly as long as its header implies.",
+  // S18a: the declared length must be exactly the header plus vertex count × stride, so the body cannot
+  // claim more splats than it carries (or carry bytes the header does not describe).
+  inspect: (prefix, length) => {
+    const layout = parsePlyHeader(prefix);
+    return layout && layout.headerBytes + layout.vertices * layout.stride === length ? HEADER_ONLY : null;
+  },
 };
 /**
  * Inflates the entire upload as it streams through (C1). A truncated, padded or corrupt gzip stream fails
@@ -549,15 +576,26 @@ async function verifyWorker(request: Request, env: ApiEnv) {
   for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
   if (difference) fail("Unauthorized worker.", 401);
 }
-async function objectResponse(env: ApiEnv, key: string, mime: string, name?: string, headers: Record<string, string> = {}) {
-  const object = await env.BUCKET.get(key);
+/**
+ * S18a: with `revalidate`, the response carries the object's ETag and answers that request's
+ * If-None-Match with a bodiless 304, so a `no-cache` response is cheap to reuse. (No Last-Modified is
+ * sent, so browsers revalidate with the ETag alone.)
+ */
+async function objectResponse(env: ApiEnv, key: string, mime: string, name?: string, headers: Record<string, string> = {}, revalidate?: Request) {
+  const ifNoneMatch = revalidate?.headers.get("if-none-match");
+  const object = await env.BUCKET.get(key, ifNoneMatch ? { onlyIf: new Headers({ "if-none-match": ifNoneMatch }) } : {});
   if (!object) fail("File not found.", 404);
+  const common = {
+    "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    ...(revalidate ? { ETag: object.httpEtag } : {}), ...headers,
+  };
+  // R2 returns the object without a body when the precondition fails, that is when the ETag matches.
+  if (!("body" in object)) return new Response(null, { status: 304, headers: common });
   // Bytes are served exactly as stored (an SPZ is gzip data, not a gzip Content-Encoding).
   return new Response(object.body, { headers: {
-    "Content-Type": mime, "Content-Length": String(object.size), "Cache-Control": "private, no-store",
-    "X-Content-Type-Options": "nosniff",
+    "Content-Type": mime, "Content-Length": String(object.size),
     ...(name ? { "Content-Disposition": `attachment; filename="${name}"` } : {}),
-    ...headers,
+    ...common,
   } });
 }
 
@@ -691,12 +729,15 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
     if (isWorker) {
       await env.DB.prepare("INSERT INTO worker_health (id,last_seen) VALUES ('gpu',?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen").bind(now).run();
       if (path[2] === "claim" && request.method === "POST") {
+        // S11 (ADR-0008): a worker that sends `{ preview: true }` starts in `previewing`; any other body
+        // (older workers send `{}`) starts in `aligning` as before. The response names the stage.
+        // S18a: read under a 4 KB cap as it streams (413 past it), before anything is written.
+        const raw = request.body ? await boundedBody(request, CLAIM_BODY_BYTES) : new Uint8Array();
+        let asked: { preview?: unknown } | null = null;
+        try { asked = JSON.parse(new TextDecoder().decode(raw)); } catch { /* any other body: `aligning` */ }
         // Expire dead attempts first so their captures can be resubmitted.
         await sweepStaleLeases(env.DB, now);
         const lease = crypto.randomUUID();
-        // S11 (ADR-0008): a worker that sends `{ preview: true }` starts in `previewing`; any other body
-        // (older workers send `{}`) starts in `aligning` as before. The response names the stage.
-        const asked = await request.json().catch(() => null) as { preview?: unknown } | null;
         const stage = asked && typeof asked === "object" && asked.preview === true ? "previewing" : "aligning";
         // `stage` is one of the two literals above, so naming its column is safe.
         // S13: the claim keeps the capture's alignment checkpoint (it is not an attempt's) and offers it.
@@ -910,18 +951,26 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         let input: ReturnType<typeof validateVideoManifest>;
         try { input = validateVideoManifest(body); } catch (error) { fail(error instanceof Error ? error.message : "Invalid capture."); }
         const id = crypto.randomUUID();
-        await env.DB.prepare("INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,source_kind,video_bytes,video_mime,keep_video) VALUES (?,?,?,'uploading',?,?,0,'video',?,?,?)")
-          .bind(id, owner, input.name, now, now, input.video.bytes, input.video.mime, input.keepVideo ? 1 : 0).run();
+        const created = await env.DB.prepare(`INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,source_kind,video_bytes,video_mime,keep_video)
+          SELECT ?2,?1,?3,'uploading',?4,?4,0,'video',?5,?6,?7 WHERE ${OWNER_ACTIVE} < ?8 AND ${OWNER_STORED} + ?5 <= ?9`)
+          .bind(owner, id, input.name, now, input.video.bytes, input.video.mime, input.keepVideo ? 1 : 0, MAX_ACTIVE_CAPTURES, MAX_OWNER_STORAGE_BYTES).run();
+        if (!created.meta.changes) await refuseOverQuota(env.DB, owner!); // S18a
         return json({ id, video: { part_bytes: VIDEO_PART_BYTES, parts: videoParts(input.video.bytes) } }, 201);
       }
       const input = validateManifest(body);
       const id = crypto.randomUUID();
       const images = input.images.map((image, index) => ({ ...image, id: `${String(index).padStart(4, "0")}-${crypto.randomUUID()}` }));
       // D1 batch is transactional: a partial manifest cannot enter the queue.
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count) VALUES (?,?,?,'uploading',?,?,?)").bind(id, owner, input.name, now, now, images.length),
-        ...images.map(image => env.DB.prepare("INSERT INTO images (id,capture_id,name,bytes,mime) VALUES (?,?,?,?,?)").bind(image.id, id, image.name, image.bytes, image.mime)),
+      // S18a: the capture row is inserted only within the owner's quotas, and each photo only if it was.
+      const declared = images.reduce((total, image) => total + image.bytes, 0);
+      const [created] = await env.DB.batch([
+        env.DB.prepare(`INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count)
+          SELECT ?2,?1,?3,'uploading',?4,?4,?5 WHERE ${OWNER_ACTIVE} < ?6 AND ${OWNER_STORED} + ?7 <= ?8`)
+          .bind(owner, id, input.name, now, images.length, MAX_ACTIVE_CAPTURES, declared, MAX_OWNER_STORAGE_BYTES),
+        ...images.map(image => env.DB.prepare("INSERT INTO images (id,capture_id,name,bytes,mime) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM captures WHERE id=?)")
+          .bind(image.id, id, image.name, image.bytes, image.mime, id)),
       ]);
+      if (!created.meta.changes) await refuseOverQuota(env.DB, owner!);
       return json({ id, images }, 201);
     }
     const id = path[2] ?? "";
@@ -980,7 +1029,11 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       if (request.method === "PUT") {
         if (job.status !== "uploading") fail("This capture no longer accepts photos.", 409);
         const bytes = await boundedBody(request, MAX_IMAGE_BYTES);
-        if (bytes.length !== image.bytes || !isImage(bytes, image.mime)) fail("Photo content does not match its upload manifest.");
+        if (bytes.length !== image.bytes) fail("Photo content does not match its upload manifest.");
+        // S18a: a real JPEG or PNG (structure walked, nothing decoded) within the client's 50 MP decode cap.
+        const size = photoSize(bytes, image.mime);
+        if (!size) fail(`This file is not a readable ${image.mime === "image/png" ? "PNG" : "JPEG"} photo.`);
+        if (!withinDecodeLimit(size)) fail(`It is ${size.width} × ${size.height} pixels (${megapixels(size)} MP), over the ${MAX_DECODE_PIXELS / 1e6} MP limit. Reduce its size and add it again.`);
         // Inputs are frozen at submit (T3). Every upload goes to a fresh key that nothing reads until
         // the conditional UPDATE below points the image at it, and that UPDATE only succeeds while the
         // capture is still `uploading`. A PUT that loses to submit deletes its object and gets 409, so
@@ -989,15 +1042,23 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         if (Date.now() > deadline) fail(RETRY_UPLOAD, 503); // S7: never store past the request deadline (§7.10)
         await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: image.mime } }).catch(() => fail(RETRY_UPLOAD, 503));
         // S7: committing() deletes the object if the batch throws.
+        // S18a: `object_key IS ?` is a compare-and-swap on the key this request read. Of two concurrent PUTs
+        // of one photo exactly one moves the reference; the other deletes what it stored, so no object is
+        // left that nothing references.
         const [marked] = await committing(env.BUCKET, key, () => env.DB.batch([
-          env.DB.prepare("UPDATE images SET uploaded=1,object_key=? WHERE id=? AND capture_id=? AND EXISTS (SELECT 1 FROM captures WHERE id=? AND status='uploading')").bind(key, image.id, id, id),
+          env.DB.prepare("UPDATE images SET uploaded=1,object_key=? WHERE id=? AND capture_id=? AND object_key IS ? AND EXISTS (SELECT 1 FROM captures WHERE id=? AND status='uploading')").bind(key, image.id, id, image.object_key, id),
           env.DB.prepare("UPDATE captures SET uploaded_count=(SELECT COUNT(*) FROM images WHERE capture_id=? AND uploaded=1) WHERE id=? AND status='uploading'").bind(id, id),
         ]));
         if (!marked.meta.changes) {
           await env.BUCKET.delete(key).catch(error => console.error("Could not delete rejected upload", key, error));
-          fail("This capture no longer accepts photos.", 409);
+          const current = await loadOwned();
+          if (current?.status !== "uploading") fail("This capture no longer accepts photos.", 409);
+          // Another PUT of this photo won the swap: the photo is uploaded (and was vetted the same way).
+          const latest = await env.DB.prepare("SELECT uploaded FROM images WHERE id=? AND capture_id=?").bind(image.id, id).first<{ uploaded: number }>();
+          if (latest?.uploaded) return json({ ok: true });
+          fail(RETRY_UPLOAD, 503);
         }
-        // A re-upload replaced an earlier object; nothing references it any more.
+        // A re-upload replaced the object this request read; nothing references it any more.
         if (image.uploaded) await env.BUCKET.delete(imageKey(id, image)).catch(error => console.error("Could not delete replaced upload", error));
         return json({ ok: true });
       }
@@ -1006,11 +1067,18 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       if (!["uploading", "failed"].includes(job.status)) return json({ status: job.status });
       // One conditional statement keeps I2 atomic. Per-attempt metrics reset so they describe this run.
       // S10: a video capture is complete once its multipart upload completed (and its video still exists).
-      const result = await env.DB.prepare("UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?,previewing_at=NULL,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,updated_at=? WHERE id=? AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)")
-        .bind(now, now, id).run();
+      // S18a: an `uploading` capture is already counted as active; a `failed` one is resubmitted only
+      // within the owner's active-capture quota.
+      const result = await env.DB.prepare(`UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?2,previewing_at=NULL,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,updated_at=?2 WHERE id=?3 AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)
+        AND (status='uploading' OR ${OWNER_ACTIVE} < ?4)`)
+        .bind(owner, now, id, MAX_ACTIVE_CAPTURES).run();
       if (!result.meta.changes) {
         const current = await loadOwned();
         if (current && !["uploading", "failed"].includes(current.status)) return json({ status: current.status });
+        if (current?.status === "failed") {
+          const usage = await env.DB.prepare(`SELECT ${OWNER_ACTIVE} AS active`).bind(owner).first<{ active: number }>();
+          if ((usage?.active ?? 0) >= MAX_ACTIVE_CAPTURES) fail(TOO_MANY_ACTIVE, 409);
+        }
         fail(job.source_kind === "video" ? "Upload the video before starting reconstruction." : "Upload all photos before starting reconstruction.", 409);
       }
       return json({ status: "queued" });
@@ -1036,13 +1104,12 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       const spzKey = lodKey ?? publishedSpzKey(job);
       const spz = spzKey != null;
       const key = spzKey ?? job.result_key ?? legacyResultKey(id);
-      // `ready` is terminal and every published key was written by exactly one PUT and is never rewritten,
-      // so the bytes behind `?v=<ready_at>` never change: the browser may keep them. Other URLs are not cached.
-      const immutable = job.ready_at != null && url.searchParams.get("v") === String(job.ready_at);
+      // S18a: `private, no-cache` with the object's ETag. The browser may keep the bytes but asks before
+      // every use, and each ask runs the owner check above, so a deleted, reprocessed or (on a shared
+      // computer) signed-out capture is never served from cache; an unchanged scene answers 304 with no body.
       return objectResponse(env, key, spz ? "application/x-spz" : "application/octet-stream", undefined, {
-        "Cache-Control": immutable ? "private, max-age=31536000, immutable" : "private, no-store",
-        "X-Splat-Format": spz ? "spz" : "ply",
-      });
+        "Cache-Control": "private, no-cache", "X-Splat-Format": spz ? "spz" : "ply",
+      }, request);
     }
     fail("Not found.", 404);
   } catch (error) {

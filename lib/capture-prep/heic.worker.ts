@@ -6,7 +6,7 @@
  * location) are written into the JPEG as a minimal APP1 segment, whichever decoder ran (exif.ts).
  */
 import type { LibHeif } from "libheif-js/libheif-wasm/libheif.js";
-import { JPEG_QUALITY, nextEncodeAttempt, type EncodeAttempt } from "./heic";
+import { HEIC_TOO_LARGE, heicTooLarge, JPEG_QUALITY, nextEncodeAttempt, type EncodeAttempt } from "./heic";
 import { HEADER_BYTES, heicSize, MAX_DECODE_PIXELS, megapixels, withinDecodeLimit, type ImageSize } from "./dimensions";
 import { decodeHeif, HeifDecodeError, HeifTooLargeError } from "./heif-decode";
 import { exifApp1, exifInsertionPoint, heifExifRanges, readCameraExif, tiffFromExifItem } from "./exif";
@@ -127,6 +127,7 @@ scope.onmessage = async event => {
   const stage = (s: ConversionStage) => scope.postMessage({ id, type: "stage", stage: s });
   let bitmap: ImageBitmap | null = null;
   try {
+    if (heicTooLarge(file)) throw new ConversionError(HEIC_TOO_LARGE); // S18a: before any byte is read
     const header = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
     bitmap = await decode(file, header, stage);
     stage("encoding");

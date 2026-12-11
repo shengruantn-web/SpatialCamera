@@ -31,7 +31,7 @@ Photos are prepared in the browser, in Web Workers, as soon as they are added. T
 - **HEIC/HEIF** files are recognised by extension, MIME type or file signature, then converted to JPEG at quality 0.92 with the correct orientation.
   - Safari decodes them natively.
   - Other browsers download a WASM decoder the first time: [libheif-js](https://github.com/catdad-experiments/libheif-js) 1.23.5 (libheif + libde265, LGPL-3.0). It is two separate files fetched only when needed, a ~90 KB loader and a ~1.4 MB `.wasm`; the `.wasm` can be replaced without rebuilding our code. Attribution, source links, the licence text and replacement steps are in [`public/third-party-notices.txt`](public/third-party-notices.txt), linked from the page footer.
-  - Photos over 50 MP are refused from the file header before decoding, with a message giving their size. A conversion that hangs is stopped after 60 s, and the user can cancel the remaining conversions.
+  - HEIC files over 64 MB are refused before they are read, and photos over 50 MP are refused from the file header before decoding, each with a message saying what to do. A conversion that hangs is stopped after 60 s, and the user can cancel the remaining conversions.
   - A photo that would exceed 20 MB is re-encoded at lower quality, then a smaller size.
   - Each file shows its status. A file that fails shows the reason and what to do; the other files continue.
   - Camera EXIF is carried into the converted JPEG: make, model, focal length (and its 35 mm equivalent) and capture time, with Orientation = 1 because the pixels are already upright. COLMAP uses the focal length as its starting guess. **Location (GPS) is never carried**, for privacy, and neither are other tags.
@@ -76,7 +76,8 @@ Open **Share** under a finished capture to create a read-only link (ADR-0010, sp
 
 - Anyone with the link can view the scene at `/s/<token>`, without signing in. `/s/<token>/embed` is the viewer alone, for an `<iframe>` on any site; the panel gives you the snippet. The snippet allows `fullscreen` and `xr-spatial-tracking`, so the embed can offer View in VR; an iframe without `xr-spatial-tracking` shows no VR button.
 - The link is shown **once**. Only a hash of it is stored, so copy it when it is created; if it is lost, create another and revoke the old one.
-- Viewers get the compact SPZ (or the PLY if the capture has no SPZ). The full PLY download is off unless you tick "Allow PLY download" for that link. Photos are never shared.
+- Viewers get the compact SPZ. The full-precision PLY is served only to links where you tick "Allow PLY download", so a capture without an SPZ (older or PLY-only results) shows nothing on a link without it. Photos are never shared.
+- Viewing means downloading: anyone who opens a link receives the scene their browser shows and can save it. Revoking stops new loads, not copies already made.
 - Each link shows its page views. Revoking a link stops it on the next request, cached scene bytes included. A scene someone already has open stays on their screen until they reload.
 - Reprocessing a capture pauses its links (404) until it is `ready` again; then they show the new result. Revoke them first if you do not want that.
 - Up to 20 active links per capture. Public routes are rate-limited per IP: 120 requests a minute through the `SHARE_LIMITER` rate-limiting binding, or, without it, a best-effort per-isolate limit (`SHARE_RATE_LIMIT`, default 120 per minute). A request without `CF-Connecting-IP` is not limited (logged once per isolate), so one header-less client cannot lock out the others.
@@ -174,7 +175,7 @@ All endpoints require `Authorization: Bearer <WORKER_TOKEN>`. After claiming, se
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null. Body `{ "preview": true }` claims into `previewing`. The job's `checkpoint` is `{ backend, version, inputs, bytes }` when an earlier attempt saved its alignment, else null |
+| POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null. Body `{ "preview": true }` claims into `previewing` (at most 4 KB, else 413). The job's `checkpoint` is `{ backend, version, inputs, bytes }` when an earlier attempt saved its alignment, else null |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | GET | `/api/worker/:id/video` | Video captures (`source_kind: "video"`, `images: []`): download the source video |
 | GET | `/api/worker/:id/checkpoint` | Download the capture's saved alignment (gzip tar); 404 if there is none |
@@ -183,11 +184,11 @@ All endpoints require `Authorization: Bearer <WORKER_TOKEN>`. After claiming, se
 | PUT | `/api/worker/:id/preview.spz` | Only while `previewing`: upload the attempt's quick preview (SPZ). Shown to the owner until the result publishes, then deleted; never shared |
 | PUT | `/api/worker/:id/result.lod.spz` | Optional, before `result`: upload the coarse LOD (an SPZ of at most 50,000 splats, 8 MB). Stored with the attempt, published by the PLY PUT |
 | PUT | `/api/worker/:id/result.spz` | Optional, before `result`: upload the SPZ conversion. Stored with the attempt, published by the PLY PUT |
-| PUT | `/api/worker/:id/result` | Upload a Gaussian PLY; completes the job (and publishes the attempt's SPZ and LOD). Safe to retry: a repeat from the lease that completed the job returns 200 |
+| PUT | `/api/worker/:id/result` | Upload a binary little-endian Gaussian PLY, exactly as long as its header implies; completes the job (and publishes the attempt's SPZ and LOD). Safe to retry: a repeat from the lease that completed the job returns 200 |
 
 Each attempt's results are stored under their own keys and published atomically, so a stale attempt can't overwrite a finished scene. Photos can't change after submit. Stale leases are expired by a Cron Trigger every 5 minutes, by the claim path, and when the capture is read. Details are in [the capture pipeline spec](docs/specs/capture-pipeline.md) §7.
 
-The prototype limits captures to 12–200 photos, 20 MB per image, 1 GB total, 90 MB per returned PLY, and 48 MB per SPZ. A video capture is one MP4/MOV of up to 1 GB and 10 minutes. JPEG/PNG signatures are checked on upload and decoding is checked in the browser; deeper image validation happens in the reconstruction tools. GPU jobs should run in an isolated environment. Large datasets, paged level-of-detail loading beyond the single coarse LOD (ADR-0007), and camera metadata ingestion are future work.
+The prototype limits captures to 12–200 photos, 20 MB per image, 1 GB total, 90 MB per returned PLY, and 48 MB per SPZ. A video capture is one MP4/MOV of up to 1 GB and 10 minutes. Each owner may have 10 captures uploading or processing at once and keep 20 GB in all (photos and videos as declared, plus results, previews and saved alignments); past either, creating or retrying a capture is refused (409) with a message saying what to free (`MAX_ACTIVE_CAPTURES` and `MAX_OWNER_STORAGE_BYTES` in `lib/validation.ts`, spec §7.16). On upload a photo must be a whole JPEG or PNG of its declared type, at most 50 MP, read from its structure without decoding (spec §7.2); a PLY must be binary little-endian with the Gaussian float properties and exactly as long as its header implies (§7.3). The reconstruction tools decode every photo, which is the full check. JSON bodies are capped as they stream (4 KB for the claim and share settings, 128 KB otherwise). GPU jobs should run in an isolated environment. Large datasets, paged level-of-detail loading beyond the single coarse LOD (ADR-0007), and camera metadata ingestion are future work.
 
 ## Hosting and architecture
 

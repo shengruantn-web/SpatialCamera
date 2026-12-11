@@ -17,6 +17,14 @@ export const JPEG_QUALITY = 0.92;
 export const JPEG_QUALITY_LADDER = [0.92, 0.85, 0.75, 0.65] as const;
 /** Never shrink a converted photo below this fraction of its original dimensions. */
 export const MIN_DOWNSCALE = 0.25;
+/**
+ * S18a: largest HEIC/HEIF source the browser reads for conversion. Conversion holds the whole file in
+ * memory before decoding it; a 48 MP iPhone HEIC is under 10 MB, so 64 MB refuses only files no camera
+ * writes, before any of their bytes are read.
+ */
+export const MAX_HEIC_SOURCE_BYTES = 64 * 1024 * 1024;
+export const heicTooLarge = (file: { size: number }) => file.size > MAX_HEIC_SOURCE_BYTES;
+export const HEIC_TOO_LARGE = `Not converted: this HEIC file is over ${MAX_HEIC_SOURCE_BYTES / 1024 / 1024} MB. Export it as a JPEG and add it again.`;
 
 export function hasHeicExtension(name: string): boolean {
   const lower = name.toLowerCase();

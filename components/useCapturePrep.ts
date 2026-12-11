@@ -19,7 +19,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { anySignal } from "../lib/capture-prep/any-signal";
-import { classifyByNameAndType, convertedNames, heicOverLimit, jpegName, sniffHeic } from "../lib/capture-prep/heic";
+import { classifyByNameAndType, convertedNames, HEIC_TOO_LARGE, heicOverLimit, heicTooLarge, jpegName, sniffHeic } from "../lib/capture-prep/heic";
 import { buildPrepReport, type PrepReport } from "../lib/capture-prep/metrics";
 import { gapPairs, overlapSupport, planGapCheck, type PhotoFeatures } from "../lib/capture-prep/overlap";
 import { analysisPool, heicPool, prepSupported } from "../lib/capture-prep/pool";
@@ -149,13 +149,14 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
     const canConvert = prepSupported();
     const sources = incoming.map((file, i) => flags[i] ? cacheKeyOf(file) : null);
     const selectedSources = new Set(live.current.flatMap(item => sourceOf.current.get(item.file) ?? []));
-    const overLimit = heicOverLimit(sources, slots, selectedSources);
+    // S18a: a HEIC too large to convert is refused before it is read, so it takes no slot.
+    const overLimit = heicOverLimit(sources.map((source, i) => heicTooLarge(incoming[i]) ? null : source), slots, selectedSources);
     for (const source of sources) if (source) inFlight.current.add(source);
     const batch: ConversionRecord[] = [];
     const keys = flags.map((heic, i) => {
       if (!heic) return 0;
       const key = nextKey.current++;
-      const message = !canConvert ? UNSUPPORTED_HEIC : overLimit[i] ? OVER_LIMIT : undefined;
+      const message = !canConvert ? UNSUPPORTED_HEIC : heicTooLarge(incoming[i]) ? HEIC_TOO_LARGE /* S18a */ : overLimit[i] ? OVER_LIMIT : undefined;
       batch.push({ key, name: incoming[i].name, status: message ? "failed" : "queued", message });
       return key;
     });
@@ -171,7 +172,7 @@ export function useCapturePrep(files: readonly { file: File }[]): CapturePrep {
       results = await Promise.all(incoming.map(async (file, i): Promise<File | null> => {
         const source = sources[i];
         if (!source) return file;
-        if (overLimit[i]) return null;
+        if (overLimit[i] || heicTooLarge(file)) return null;
         const key = keys[i];
         const cached = converted.current.get(source);
         if (cached) { update(key, { status: "done", bytes: cached.size }); return cached; }

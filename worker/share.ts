@@ -7,7 +7,7 @@
  * its capture is `ready`, and that is checked on every request, scene bytes included, so revoking a link
  * (or deleting or resubmitting the capture) takes effect on the next request.
  */
-import { legacyResultKey, publishedLodKey, publishedSpzKey, type ApiEnv } from "./api";
+import { boundedBody, legacyResultKey, publishedLodKey, publishedSpzKey, type ApiEnv } from "./api";
 
 /** A Workers Rate Limiting binding (`ratelimits` in the Wrangler config). */
 export interface RateLimiter {
@@ -51,10 +51,11 @@ const toShare = (row: ShareRow) => ({
   id: row.id, created_at: row.created_at, revoked_at: row.revoked_at, views: row.views, allow_download: Boolean(row.allow_download),
 });
 
+/** Share settings: a JSON object of at most 4 KB, read as it streams and abandoned at the cap (S18a). */
 async function smallJson(request: Request): Promise<Record<string, unknown> | null> {
-  if (Number(request.headers.get("content-length") || 0) > 4096) return null;
-  const text = await request.text().catch(() => null);
-  if (text == null || text.length > 4096) return null;
+  let bytes: Uint8Array;
+  try { bytes = request.body ? await boundedBody(request, 4096) : new Uint8Array(); } catch { return null; }
+  const text = new TextDecoder().decode(bytes);
   if (!text.trim()) return {};
   try {
     const value: unknown = JSON.parse(text);
@@ -209,12 +210,22 @@ const SHARED_SELECT = `SELECT s.id AS share_id,s.allow_download,c.id AS capture_
 const BASE_HEADERS = { "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff" };
 /** Data responses (JSON, scene bytes) are never documents: no scripts, no framing. */
 const DATA_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox";
-const PAGE_FRAMING = {
-  page: { "Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" },
-  // The embed is the one response any site may frame. No X-Frame-Options: it would override nothing in
-  // modern browsers but block older ones.
-  embed: { "Content-Security-Policy": "frame-ancestors *" },
-} as const;
+/**
+ * S18a: the policy of the share page and the embed. Scripts come only from this origin, or inline with
+ * this response's nonce, which vinext puts on every inline and preloaded script it renders (it reads the
+ * nonce from the CSP header of the request it is given). The Spark viewer compiles WebAssembly
+ * ('wasm-unsafe-eval') and runs its decoder in a blob: (or data:) worker; the stylesheet imports Google
+ * Fonts. The embed is the one response any site may frame. It has no X-Frame-Options: that would
+ * override nothing in modern browsers but block older ones.
+ */
+function pagePolicy(kind: "page" | "embed", nonce: string) {
+  return [
+    "default-src 'self'", `script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'`, "worker-src 'self' blob: data:",
+    "connect-src 'self' blob: data:", "img-src 'self' data: blob:", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com", "object-src 'none'", "base-uri 'none'", "form-action 'none'",
+    kind === "embed" ? "frame-ancestors *" : "frame-ancestors 'none'",
+  ].join("; ");
+}
 
 type PageKind = "page" | "embed" | null;
 /**
@@ -333,10 +344,17 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
       ? await env.DB.prepare("UPDATE shares SET views=views+1 WHERE token_hash=? AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM captures WHERE id=shares.capture_id AND status='ready') RETURNING id").bind(hash).first()
       : await env.DB.prepare(SHARED_SELECT).bind(hash).first();
     if (!live) return notFound(route);
-    const rendered = await renderPage(request);
+    // S18a: a fresh nonce per response, handed to the renderer in the request's CSP header (replacing any
+    // the client sent), and the same policy on the response, replacing any the renderer set.
+    const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+    const policy = pagePolicy(route, nonce);
+    const forwarded = new Headers(request.headers);
+    forwarded.set("Content-Security-Policy", policy);
+    const rendered = await renderPage(new Request(request, { headers: forwarded }));
     const response = new Response(rendered.body, rendered);
-    for (const [name, value] of Object.entries({ ...BASE_HEADERS, ...PAGE_FRAMING[route], "Cache-Control": "no-store" })) response.headers.set(name, value);
+    for (const [name, value] of Object.entries({ ...BASE_HEADERS, "Content-Security-Policy": policy, "Cache-Control": "no-store" })) response.headers.set(name, value);
     if (route === "embed") response.headers.delete("X-Frame-Options");
+    else response.headers.set("X-Frame-Options", "DENY");
     return response;
   }
 
@@ -346,21 +364,24 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
   const plyKey = shared.result_key ?? legacyResultKey(shared.capture_id);
   const lodKey = publishedLodKey(shared); // S12
   const download = Boolean(shared.allow_download);
+  // S18a: without an SPZ the only scene is the full-precision PLY, so it is viewable only when the owner
+  // allowed downloads. Otherwise the link serves no scene data at all (the page says it is not viewable).
+  const sceneKey = spzKey ?? (download ? plyKey : null);
   if (route === "info") {
     return json({
-      name: shared.name, format: spzKey ? "spz" : "ply", scene_bytes: spzKey ? shared.spz_bytes : shared.result_bytes,
-      lod_bytes: lodKey ? shared.lod_bytes : null, download, download_bytes: download ? shared.result_bytes : null,
+      name: shared.name, format: spzKey ? "spz" : sceneKey ? "ply" : null, scene_bytes: spzKey ? shared.spz_bytes : sceneKey ? shared.result_bytes : null,
+      lod_bytes: sceneKey && lodKey ? shared.lod_bytes : null, download, download_bytes: download ? shared.result_bytes : null,
     }, 200, { ...BASE_HEADERS, "Content-Security-Policy": DATA_CSP });
   }
   if (route === "scene") {
+    if (!sceneKey) return notFound(false);
     // S12: `?lod=0` is the coarse LOD, under the same token check and caching as the scene itself.
     const level = new URL(request.url).searchParams.get("lod");
     if (level !== null) {
       if (level !== "0" || !lodKey) return notFound(false);
       return objectResponse(env, request, lodKey, "application/x-spz", { "Cache-Control": "private, no-cache", "X-Splat-Format": "spz" }, true);
     }
-    // The PLY is served here only when the capture has no SPZ: it is then the only scene there is.
-    return objectResponse(env, request, spzKey ?? plyKey, spzKey ? "application/x-spz" : "application/octet-stream", {
+    return objectResponse(env, request, sceneKey, spzKey ? "application/x-spz" : "application/octet-stream", {
       "Cache-Control": "private, no-cache", "X-Splat-Format": spzKey ? "spz" : "ply",
     }, true);
   }

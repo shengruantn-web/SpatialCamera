@@ -5,6 +5,7 @@ import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { gzipSync } from 'node:zlib';
 import { applyMigrations } from '../db/migrate.mjs';
+import { splatPly } from './fixtures/splat-ply.mjs';
 
 let mf, db, bucket;
 const token = 'isolated-test-worker-token-not-for-production';
@@ -20,8 +21,7 @@ function videoBytes(length, seed = 1) {
   Buffer.from('ftypisom').copy(bytes, 4);
   return bytes;
 }
-const properties = ['x', 'y', 'z', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'f_dc_0', 'f_dc_1', 'f_dc_2'];
-const splat = () => Buffer.from(`ply\nformat ascii 1.0\nelement vertex 1\n${properties.map(p => `property float ${p}\n`).join('')}end_header\n0 0 0 1 -2 -2 -2 1 0 0 0 0 0 0\n`);
+const splat = splatPly; // S18a: a valid binary Gaussian PLY
 
 async function request(path, method = 'GET', data, headers = {}) {
   return mf.dispatchFetch(`http://localhost/api/${path}`, { method, headers: { 'oai-authenticated-user-email': owner, ...(Buffer.isBuffer(data) ? { 'content-length': String(data.length) } : {}), ...headers }, body: data && (Buffer.isBuffer(data) ? data : JSON.stringify(data)) });

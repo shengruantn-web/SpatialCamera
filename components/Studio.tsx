@@ -113,8 +113,10 @@ export default function Studio() {
     ? `${previewingAt ?? 0}-${previewBytes}` : null, [previewBytes, previewingAt, activeStatus]);
   const isReady = activeStatus === "ready";
   // The scene route serves the compact SPZ when the worker delivered one (else the PLY); `v` names the
-  // published version, so the browser may cache it as immutable. If an SPZ will not decode, the viewer
-  // falls back to the PLY archive. S12: a coarse LOD, when published, is shown first (same caching).
+  // published version so a reprocessed scene gets a fresh URL. S18a: the response is `private, no-cache`
+  // with an ETag, so the browser revalidates (and the owner check runs) before reusing cached bytes. If an
+  // SPZ will not decode, the viewer falls back to the PLY archive. S12: a coarse LOD, when published, is
+  // shown first (same caching).
   const displaySource = useMemo<SceneSource>(() => isReady ? {
     name: activeName!, url: `/api/captures/${readyId}/scene?v=${readyAt}`,
     fallbackUrl: hasSpz ? `/api/captures/${readyId}/result.ply` : undefined,
@@ -330,7 +332,7 @@ export default function Studio() {
             {active.status === "failed" && <button className="primary" onClick={retry}><RotateCcw size={16} /> Retry reconstruction</button>}
             {active.status === "ready" && <a className="primary" href={`/api/captures/${active.id}/result.ply?download`}><Download size={16} /> Download PLY{active.result_bytes ? ` · ${formatBytes(active.result_bytes)}` : ""}</a>}
             {active.status === "ready" && active.spz_bytes ? <p className="privacy-note">The viewer streams a {formatBytes(active.spz_bytes)} SPZ; the PLY is the full-precision archive.</p> : null}
-            {active.status === "ready" && <SharePanel key={active.id} captureId={active.id} name={active.name} /> /* S8 share links */}
+            {active.status === "ready" && <SharePanel key={active.id} captureId={active.id} name={active.name} hasSpz={hasSpz} /> /* S8 share links */}
             <button className="text-button" onClick={clear}>Start another capture <ArrowRight size={15} /></button>
           </div> : videoMode || videoResume ? <VideoPanel videoMode={videoMode} capture={videoResume} disabled={!!serverError} onCreated={id => { setActiveId(id); wake.current(); }} onSubmitted={id => { setActiveId(id); wake.current(); }} onCancel={() => setVideoMode(false)} /> /* S10 */ : <>
             <p className="panel-description">One place, from different angles.<br />We’ll put the pieces together.</p>
