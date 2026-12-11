@@ -226,11 +226,12 @@ function buildEngine(host: HTMLDivElement, { onLost, onRestored, onXr }: EngineE
       observer.disconnect(); cancelAnimationFrame(frameId); orbit.removeEventListener("change", requestRender); orbit.dispose();
       canvas.remove();
       // Release the context now rather than at garbage collection (the viewer unmounts on tab changes), but after
-      // Spark's depth sort: Spark never awaits it, so a teardown beneath it rejects with no handler. Nothing renders
-      // now, so no new sort follows; a sort stuck by a real failure only delays the release.
+      // Spark's depth sort and LOD update: Spark never awaits them, so a teardown beneath either rejects with no
+      // handler. Nothing renders now, so neither starts again; one stuck by a real failure only delays the release.
       const giveUp = performance.now() + 3000;
+      const busy = () => spark.sorting || spark.lodWorker?.queue != null;
       const release = () => {
-        if (spark.sorting && !lost && performance.now() < giveUp) { setTimeout(release, 20); return; }
+        if (busy() && !lost && performance.now() < giveUp) { setTimeout(release, 20); return; }
         spark.dispose(); renderer.dispose(); renderer.forceContextLoss();
       };
       release();

@@ -93,5 +93,7 @@ test('leaving the Studio while its scene loads raises no error', async ({ page }
   }
   // Enabled only once the last scene loaded with no error shown.
   await expect(page.getByRole('button', { name: 'Rotate scene' })).toBeEnabled({ timeout: 45000 });
+  // Outlasts the viewer's 3 s wait for Spark, so a late rejection from an earlier teardown still fails the test.
+  await page.waitForTimeout(3500);
   expect(errors).toEqual([]);
 });
