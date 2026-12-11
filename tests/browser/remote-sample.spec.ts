@@ -21,10 +21,11 @@ test('the real sample scene from sparkjs.dev loads on the home page', async ({ p
   const headers = await response.allHeaders();
   const timing = response.request().timing();
   console.log(`sample: content-encoding=${headers['content-encoding'] ?? 'none'} content-length=${headers['content-length']} downloaded in ${Math.round(timing.responseEnd)}ms`);
-  // The splat count appears only once the scene has decoded; a failed load shows an alert instead.
-  const outcome = page.getByText(/\d+k splats/).or(page.getByRole('alert'));
-  await expect(outcome).toBeVisible({ timeout: 180_000 });
-  expect(await page.getByRole('alert').allTextContents(), 'the viewer reported a failure').toEqual([]);
+  // The splat count appears only once the scene has decoded; a failed load shows an alert instead. Next's
+  // route announcer is an empty alert on every page, so only an alert with text counts.
+  const failure = page.getByRole('alert').filter({ hasText: /\S/ });
+  await expect(page.getByText(/\d+k splats/).or(failure)).toBeVisible({ timeout: 180_000 });
+  expect(await failure.allTextContents(), 'the viewer reported a failure').toEqual([]);
   console.log(`shown: "${await page.getByText(/\d+k splats/).textContent()}" ${Date.now() - opened}ms after opening the page`);
   expect(errors).toEqual([]);
 });
