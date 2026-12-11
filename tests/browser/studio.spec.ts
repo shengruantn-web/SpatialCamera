@@ -78,3 +78,20 @@ test('the viewer can be orbited, zoomed and reset from the keyboard (R4.4)', asy
   await expect.poll(async () => (await pixels()).equals(start), { timeout: 15000 }).toBe(true);
   expect(errors).toEqual([]);
 });
+
+test('leaving the Studio while its scene loads raises no error', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await openStudio(page);
+  // Each tab change disposes the viewer the moment its canvas exists, with the scene still loading and sorting.
+  for (let i = 0; i < 10; i++) {
+    await expect(page.getByRole('application', { name: /Interactive 3D scene/ })).toBeAttached({ timeout: 30000 });
+    await page.getByRole('button', { name: 'My captures' }).click();
+    await expect(page.getByRole('heading', { name: 'Your little worlds.' })).toBeVisible();
+    await page.getByRole('button', { name: 'Studio', exact: true }).click();
+  }
+  // Enabled only once the last scene loaded with no error shown.
+  await expect(page.getByRole('button', { name: 'Rotate scene' })).toBeEnabled({ timeout: 45000 });
+  expect(errors).toEqual([]);
+});
