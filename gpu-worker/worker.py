@@ -1019,6 +1019,43 @@ class Worker:
                 time.sleep(15)
 
 
+def check_connection(worker, show_status=False):
+    """S20 (spec §7.17): one GET of /api/worker/status proves the URL, WORKER_TOKEN and the gateway's service
+    access from this machine. It takes no lease, claims nothing and records no heartbeat. Returns the exit code."""
+    where = f"{worker.base_url}/api/worker/status"
+    try:
+        status = worker.request("status")
+    except urllib.error.HTTPError as exc:
+        try:
+            error = json.loads(exc.read()).get("error")
+        except Exception:
+            error = None
+        finally:
+            exc.close()
+        if not error:
+            hint = ("not the app's answer, so the hosting gateway or another server sent it. Grant this machine service "
+                    "access to /api/worker/* (with SPATIAL_GATEWAY_HEADERS if the gateway wants headers) and check --url.")
+        elif exc.code == 401:
+            hint = f"{error} WORKER_TOKEN does not match the site's."
+        elif exc.code == 404:
+            hint = f"{error} The site runs a web app older than this worker; deploy the current one."
+        else:
+            hint = error
+        print(f"Check failed: HTTP {exc.code} from {where}: {hint}", file=sys.stderr, flush=True)
+        return 1
+    except (RuntimeError, OSError, http.client.HTTPException) as exc:
+        print(f"Check failed: {where}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    if not isinstance(status, dict) or not isinstance(status.get("captures"), dict):
+        print(f"Check failed: {where} answered JSON that is not the status. Deploy the current web app.", file=sys.stderr, flush=True)
+        return 1
+    print(f"OK: {worker.base_url} accepts this WORKER_TOKEN through the gateway; "
+          f"{status['captures'].get('queued', 0)} captures queued.", flush=True)
+    if show_status:
+        print(json.dumps(status, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     EXIT_SIGNALS.install()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1034,6 +1071,9 @@ if __name__ == "__main__":
                              "on this machine after its job")
     parser.add_argument("--env-file", type=Path, help="Read WORKER_TOKEN from a local dotenv file without executing it")
     parser.add_argument("--once", action="store_true", help="Process at most one queued capture and exit")
+    parser.add_argument("--check", action="store_true",
+                        help="Prove the URL, WORKER_TOKEN and gateway access with one read-only request, then exit")
+    parser.add_argument("--status", action="store_true", help="Print the queue and cron status (as --check), then exit")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg for video captures (S10)")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe for video captures (S10)")
     parser.add_argument("--preview", choices=("off", "fast"), default="off",
@@ -1051,6 +1091,8 @@ if __name__ == "__main__":
                 token = value.strip().strip("\"'")
     if len(token) < 32:
         parser.error("WORKER_TOKEN must contain at least 32 characters and match the web server.")
+    if args.check or args.status:
+        sys.exit(check_connection(Worker(args.url, token, args.iterations), show_status=args.status))
     if args.iterations < 1000 or args.iterations > 30000:
         parser.error("Choose 1000–30000 iterations.")
     if not 256 <= args.max_resolution <= 4096 or not 1000 <= args.max_splats <= 1000000:
