@@ -8,6 +8,7 @@
  * (or deleting or resubmitting the capture) takes effect on the next request.
  */
 import { boundedBody, legacyResultKey, publishedLodKey, publishedSpzKey, type ApiEnv } from "./api";
+import { contentDisposition } from "./download"; // S22
 
 /** A Workers Rate Limiting binding (`ratelimits` in the Wrangler config). */
 export interface RateLimiter {
@@ -388,6 +389,6 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
   // route === "download": the full-precision PLY, only with the owner's opt-in.
   if (!download) return notFound(false);
   return objectResponse(env, request, plyKey, "application/octet-stream", {
-    "Cache-Control": "private, no-store", "Content-Disposition": 'attachment; filename="spatial-capture.ply"',
+    "Cache-Control": "private, no-store", "Content-Disposition": contentDisposition(shared.name, "ply"),
   }, false);
 }

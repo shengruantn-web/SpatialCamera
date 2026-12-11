@@ -561,7 +561,7 @@ test('an attempt publishes its SPZ with its PLY; the viewer gets the SPZ, the ar
   assert.equal((await request(`captures/${capture.id}/scene?v=${ready.ready_at}`, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid', 'if-none-match': etag })).status, 404);
   // The full-precision PLY stays available as the archive download.
   const archive = await request(`captures/${capture.id}/result.ply?download`);
-  assert.equal(archive.headers.get('content-disposition'), 'attachment; filename="spatial-capture.ply"');
+  assert.equal(archive.headers.get('content-disposition'), 'attachment; filename="Integration fixture.ply"');
   assert.deepEqual(Buffer.from(await archive.arrayBuffer()), ply);
   assert.equal((await request(`captures/${capture.id}/scene`, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid' })).status, 404);
 

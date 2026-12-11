@@ -7,6 +7,7 @@ import {
 import { MAX_DECODE_PIXELS, megapixels, withinDecodeLimit } from "../lib/capture-prep/dimensions"; // S18a
 import { handleOwnerShares } from "./share"; // S8
 import { handleMetrics } from "./metrics"; // S15
+import { contentDisposition } from "./download"; // S22
 
 export interface ApiEnv {
   DB: D1Database;
@@ -15,7 +16,7 @@ export interface ApiEnv {
   LOCAL_DEV?: string;
 }
 type Job = {
-  id: string; owner: string; status: string; lease: string | null; image_count: number; updated_at: number;
+  id: string; owner: string; name: string; status: string; lease: string | null; image_count: number; updated_at: number;
   result_key: string | null; spz_key: string | null; spz_bytes: number | null; ready_at: number | null;
   // S10 (ADR-0009)
   source_kind: "photos" | "video"; video_key: string | null; video_upload_id: string | null; video_bytes: number | null;
@@ -581,7 +582,7 @@ async function verifyWorker(request: Request, env: ApiEnv) {
  * If-None-Match with a bodiless 304, so a `no-cache` response is cheap to reuse. (No Last-Modified is
  * sent, so browsers revalidate with the ETag alone.)
  */
-async function objectResponse(env: ApiEnv, key: string, mime: string, name?: string, headers: Record<string, string> = {}, revalidate?: Request) {
+async function objectResponse(env: ApiEnv, key: string, mime: string, disposition?: string, headers: Record<string, string> = {}, revalidate?: Request) {
   const ifNoneMatch = revalidate?.headers.get("if-none-match");
   const object = await env.BUCKET.get(key, ifNoneMatch ? { onlyIf: new Headers({ "if-none-match": ifNoneMatch }) } : {});
   if (!object) fail("File not found.", 404);
@@ -594,7 +595,7 @@ async function objectResponse(env: ApiEnv, key: string, mime: string, name?: str
   // Bytes are served exactly as stored (an SPZ is gzip data, not a gzip Content-Encoding).
   return new Response(object.body, { headers: {
     "Content-Type": mime, "Content-Length": String(object.size),
-    ...(name ? { "Content-Disposition": `attachment; filename="${name}"` } : {}),
+    ...(disposition ? { "Content-Disposition": disposition } : {}),
     ...common,
   } });
 }
@@ -619,7 +620,7 @@ async function handleVideo(request: Request, env: ApiEnv, job: Job, rest: string
   const mime = job.video_mime ?? "video/mp4";
   if (route === "" && request.method === "GET") {
     if (!job.video_uploaded || !job.video_key) fail("Video not found.", 404);
-    return objectResponse(env, job.video_key, mime, url.searchParams.has("download") ? `spatial-capture.${VIDEO_TYPES[mime] ?? "mp4"}` : undefined);
+    return objectResponse(env, job.video_key, mime, url.searchParams.has("download") ? contentDisposition(job.name, VIDEO_TYPES[mime] ?? "mp4") : undefined);
   }
   const bytes = job.video_bytes ?? 0;
   const parts = videoParts(bytes);
@@ -1091,7 +1092,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
     // The PLY archive (the full-precision result) and download.
     if (path[3] === "result.ply" && request.method === "GET") {
       if (job.status !== "ready") fail("The scene is not ready yet.", 409);
-      return objectResponse(env, job.result_key ?? legacyResultKey(id), "application/octet-stream", url.searchParams.has("download") ? "spatial-capture.ply" : undefined);
+      return objectResponse(env, job.result_key ?? legacyResultKey(id), "application/octet-stream", url.searchParams.has("download") ? contentDisposition(job.name, "ply") : undefined);
     }
     // What the viewer loads: the SPZ when the attempt published one, otherwise the PLY.
     if (path[3] === "scene" && request.method === "GET") {
