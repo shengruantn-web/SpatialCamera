@@ -27,7 +27,7 @@ test('privacy, terms and notices are reachable from every footer without the API
   await openStudio(page);
   await page.getByRole('navigation', { name: 'Legal' }).getByRole('link', { name: 'Privacy' }).click();
   await expect(page).toHaveURL(/\/privacy$/);
-  await page.getByRole('link', { name: 'Spatial Camera home' }).click();
+  await page.getByRole('link', { name: /^spatial camera.*home$/ }).click();
   await expect(page.getByRole('heading', { name: 'Places worth keeping.' })).toBeVisible();
   expect(errors).toEqual([]);
 });
