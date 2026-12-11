@@ -10,9 +10,15 @@ import { fileURLToPath } from "node:url";
 
 /** The Cron Trigger runs every 5 minutes; two missed runs fail the check. */
 export const CRON_MAX_AGE_S = 600;
-/** What the hosting gateway must serve without sign-in, and the type each answers with. */
-export const ANONYMOUS_PAGES = [["/privacy", "text/html"], ["/terms", "text/html"], ["/third-party-notices.txt", "text/plain"], ["/favicon.svg", "image/svg+xml"]];
-const STATIC_ASSET = /["'](\/_next\/static\/[^"'?#\s]+)/;
+/** What the hosting gateway must serve without sign-in, the type each answers with, and what only the app's file holds. */
+export const ANONYMOUS_PAGES = [
+  ["/privacy", "text/html", /<article class="legal"><h1>Privacy<\/h1>/],
+  ["/terms", "text/html", /<article class="legal"><h1>Terms<\/h1>/],
+  ["/third-party-notices.txt", "text/plain", /^SpatialCamera: third-party notices$/m],
+  ["/favicon.svg", "image/svg+xml", /^<(svg|\?xml)/],
+];
+const STATIC_ASSET = /["'](\/_next\/static\/[^"'?#\s]+\.(js|css))["'?#]/;
+const ASSET_TYPES = { js: ["text/javascript", "application/javascript"], css: ["text/css"] };
 
 /** An error message for a URL the token must not be sent to, as gpu-worker/worker.py refuses it; else null. */
 export function urlProblem(text) {
@@ -24,11 +30,13 @@ export function urlProblem(text) {
 }
 
 const redirected = response => response.status >= 300 && response.status < 400;
-function expectPage(response, type) {
+const contentType = response => response.headers.get("content-type") ?? "";
+const parseJson = text => { try { return JSON.parse(text); } catch { return null; } };
+function expectPage(response, ...types) {
   if (redirected(response)) throw new Error(`HTTP ${response.status} to ${response.headers.get("location") ?? "nowhere"}: the gateway must serve this path without sign-in`);
   if (response.status !== 200) throw new Error(`HTTP ${response.status}, expected 200`);
-  const got = response.headers.get("content-type") ?? "";
-  if (!got.startsWith(type)) throw new Error(`Content-Type ${got || "missing"}, expected ${type}`);
+  const got = contentType(response);
+  if (!types.some(type => got.startsWith(type))) throw new Error(`Content-Type ${got || "missing"}, expected ${types.join(" or ")}: a gateway page instead of the app's file?`);
 }
 
 /** Runs every check against `base` and returns `[{ name, ok, detail }]`. */
@@ -45,10 +53,19 @@ export async function smoke(base, { token = "", gatewayHeaders = {}, fetch = glo
   };
 
   await check("a forged oai-authenticated-user-email gets no access (F1)", async () => {
-    const response = await get("/api/captures", { "oai-authenticated-user-email": "smoke-forged@example.invalid" });
-    await response.body?.cancel();
-    if (response.ok) throw new Error(`HTTP ${response.status}: the gateway passed the forged header through; it must strip it on every request`);
-    return `HTTP ${response.status}`;
+    const expected = "expected 401, 403, a sign-in redirect or a sign-in page";
+    let response, body;
+    try {
+      response = await get("/api/captures", { "oai-authenticated-user-email": "smoke-forged@example.invalid" });
+      body = await response.text();
+    } catch (error) {
+      throw new Error(`inconclusive, no answer (${error.cause?.message ?? error.message}); ${expected}`);
+    }
+    if (Array.isArray(parseJson(body)?.captures)) throw new Error(`HTTP ${response.status} with the Worker's captures list: the gateway passed the forged header through; it must strip it on every request`);
+    if (response.status === 401 || response.status === 403) return `HTTP ${response.status}`;
+    if (redirected(response)) return `HTTP ${response.status} to ${response.headers.get("location") ?? "nowhere"}`;
+    if (response.status === 200 && contentType(response).startsWith("text/html")) return "HTTP 200 sign-in page";
+    throw new Error(`inconclusive, HTTP ${response.status} ${contentType(response) || "without a Content-Type"}; ${expected}`);
   });
   await check("an unknown share link reaches the Worker's 404 without sign-in", async () => {
     const response = await get(`/s/${randomBytes(16).toString("base64url")}`);
@@ -58,21 +75,22 @@ export async function smoke(base, { token = "", gatewayHeaders = {}, fetch = glo
     return "HTTP 404";
   });
   let privacy = "";
-  for (const [path, type] of ANONYMOUS_PAGES) {
+  for (const [path, type, marker] of ANONYMOUS_PAGES) {
     await check(`${path} answers without sign-in`, async () => {
       const response = await get(path);
       const body = await response.text();
       expectPage(response, type);
+      if (!marker.test(body)) throw new Error(`HTTP 200 ${type} without ${marker}: not the app's file (a gateway sign-in page?)`);
       if (path === "/privacy") privacy = body;
       return "HTTP 200";
     });
   }
   await check("a /_next/static/ asset the privacy page loads answers without sign-in", async () => {
-    const asset = STATIC_ASSET.exec(privacy)?.[1];
-    if (!asset) throw new Error("the privacy page did not load, or references no /_next/static/ file");
+    const [, asset, extension] = STATIC_ASSET.exec(privacy) ?? [];
+    if (!asset) throw new Error("the privacy page did not load, or references no /_next/static/ .js or .css file");
     const response = await get(asset);
     await response.body?.cancel();
-    if (redirected(response) || response.status !== 200) throw new Error(`${asset}: HTTP ${response.status}; the gateway must serve /_next/static/* without sign-in`);
+    try { expectPage(response, ...ASSET_TYPES[extension]); } catch (error) { throw new Error(`${asset}: ${error.message}`); }
     return asset;
   });
 
@@ -80,9 +98,7 @@ export async function smoke(base, { token = "", gatewayHeaders = {}, fetch = glo
   await check("GET /api/worker/status with WORKER_TOKEN returns JSON (gateway service access)", async () => {
     if (!token) throw new Error("WORKER_TOKEN is not set");
     const response = await get("/api/worker/status", { ...gatewayHeaders, Authorization: `Bearer ${token}` });
-    const body = await response.text();
-    let parsed = null;
-    try { parsed = JSON.parse(body); } catch { /* a gateway page */ }
+    const parsed = parseJson(await response.text());
     if (redirected(response) || (response.status !== 200 && !parsed?.error)) {
       throw new Error(`HTTP ${response.status} from the gateway, not the Worker: grant this client service access to /api/worker/* and set SPATIAL_GATEWAY_HEADERS`);
     }

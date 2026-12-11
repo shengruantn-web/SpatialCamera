@@ -206,10 +206,10 @@ npm run smoke:prod -- https://your-site
 
 | Check | Passes when | A failure means |
 | --- | --- | --- |
-| `a forged oai-authenticated-user-email gets no access (F1)` | `GET /api/captures` with a forged header, sent without sign-in, is not answered 2xx | **Stop.** Anyone can act as any owner. Fix the header rule (step 8) before anything else |
+| `a forged oai-authenticated-user-email gets no access (F1)` | `GET /api/captures` with a forged header, sent without sign-in, answers 401, 403, a redirect or an HTML sign-in page, never the captures list | `with the Worker's captures list`: **stop.** Anyone can act as any owner. Fix the header rule (step 8) before anything else. `inconclusive`: an error or no answer, which proves nothing either way. Fix it and run the check again |
 | `an unknown share link reaches the Worker's 404 without sign-in` | `/s/<random token>` answers the Worker's 404 page "This link is not available" | `/s/*` is not anonymous, or the request never reached the Worker |
-| `/privacy`, `/terms`, `/third-party-notices.txt`, `/favicon.svg` `answers without sign-in` | 200 with the expected content type | That path is not anonymous (step 8) |
-| `a /_next/static/ asset the privacy page loads answers without sign-in` | 200 | `/_next/static/*` is not anonymous, so shared scenes and legal pages load without scripts or styles |
+| `/privacy`, `/terms`, `/third-party-notices.txt`, `/favicon.svg` `answers without sign-in` | 200 with the expected content type and what only the app's file holds: the page's heading, the notices' first line, an SVG | That path is not anonymous (step 8). `not the app's file`: the gateway answered with its own page, often its sign-in page |
+| `a /_next/static/ asset the privacy page loads answers without sign-in` | 200 with a JavaScript or CSS content type | `/_next/static/*` is not anonymous, so shared scenes and legal pages load without scripts or styles |
 | `GET /api/worker/status with WORKER_TOKEN returns JSON (gateway service access)` | 200 with the status | The detail says whether the token, the gateway or the build is at fault, as in step 10 |
 | `the cron ran in the last 10 minutes` | `cron_run_age_s` is at most 600 | `no cron run recorded`: the host does not run the Cron Trigger (step 9). `last run N s ago`: it stopped |
 
@@ -282,7 +282,7 @@ The next cron runs collect them, keeping the published PLY, SPZ and LOD. *Worked
 If a capture gives up again, read the error logged before its "gave up" line (`Attempt garbage collection failed <id> …`), fix that cause and reset it again. If the cause cannot be fixed, clean up by hand:
 
 ```sql
-SELECT status, result_key, spz_key, lod_key, source_kind, keep_video FROM captures WHERE id = '<id>';
+SELECT status, updated_at, result_key, spz_key, lod_key, source_kind, keep_video FROM captures WHERE id = '<id>';
 ```
 
 In the R2 bucket's object browser in the Cloudflare dashboard, delete the objects under `<id>/attempts/` except these:
@@ -290,10 +290,10 @@ In the R2 bucket's object browser in the Cloudflare dashboard, delete the object
 - `ready`: keep `result_key`, `spz_key` and `lod_key`. A `result_key` ending in `/result.ply` with an empty `spz_key` also keeps the `result.spz` beside it. For a `video` capture with `keep_video` 0, also delete everything under `<id>/video/`.
 - `failed`: keep nothing.
 
-Then mark it collected. `<status>` is the status you read, so the update changes nothing if the owner retried the capture meanwhile (the retry's own collection then takes over):
+Then mark it collected. `<status>` and `<updated_at>` are the values you read. As in the cron's collector, the update then changes nothing if the owner retried the capture meanwhile, even if that retry has already failed again (the retry's own collection takes over):
 
 ```sql
-UPDATE captures SET gc_pending = 0, video_key = CASE WHEN status = 'ready' AND source_kind = 'video' AND keep_video = 0 THEN NULL ELSE video_key END WHERE id = '<id>' AND status = '<status>';
+UPDATE captures SET gc_pending = 0, video_key = CASE WHEN status = 'ready' AND source_kind = 'video' AND keep_video = 0 THEN NULL ELSE video_key END WHERE id = '<id>' AND status = '<status>' AND updated_at = <updated_at>;
 ```
 
 ### Deletions that do not finish

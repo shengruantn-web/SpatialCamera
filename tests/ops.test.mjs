@@ -2,6 +2,7 @@
 // stand-in hosting gateway in front of the Worker (Miniflare, real D1 + R2).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -29,13 +30,14 @@ const runCron = async mf => (await mf.getWorker()).scheduled({ cron: '*/5 * * * 
 before(async () => {
   // Mirrors worker/index.ts: /api/* → handleApi, /s/* → handleSharePublic, the cron → handleScheduled.
   // Everything else stands in for the built app: the pages and the static file the gateway must let through.
+  const file = path => JSON.stringify(readFileSync(path, 'utf8'));
   const result = await build({ stdin: { contents: `import { handleApi, handleScheduled } from "./worker/api.ts";
     import { handleSharePublic, isSharePath } from "./worker/share.ts";
     const app = {
-      '/privacy': ['<!doctype html><script src="/_next/static/chunks/app-1a2b.js"></script><h1>Privacy</h1>', 'text/html; charset=utf-8'],
-      '/terms': ['<!doctype html><h1>Terms</h1>', 'text/html; charset=utf-8'],
-      '/third-party-notices.txt': ['Third-party notices', 'text/plain; charset=utf-8'],
-      '/favicon.svg': ['<svg xmlns="http://www.w3.org/2000/svg"/>', 'image/svg+xml'],
+      '/privacy': ['<!doctype html><script src="/_next/static/chunks/app-1a2b.js"></script><main><article class="legal"><h1>Privacy</h1></article></main>', 'text/html; charset=utf-8'],
+      '/terms': ['<!doctype html><main><article class="legal"><h1>Terms</h1></article></main>', 'text/html; charset=utf-8'],
+      '/third-party-notices.txt': [${file('public/third-party-notices.txt')}, 'text/plain; charset=utf-8'],
+      '/favicon.svg': [${file('public/favicon.svg')}, 'image/svg+xml'],
       '/_next/static/chunks/app-1a2b.js': ['void 0', 'text/javascript'],
     };
     export default {
@@ -55,6 +57,7 @@ after(async () => { await Promise.all(sites.map(mf => mf.dispose())); });
 
 const status = (mf, headers = {}) => mf.dispatchFetch('http://localhost/api/worker/status', { headers });
 const bearer = value => ({ authorization: `Bearer ${value}` });
+const age = value => { assert.ok(Number.isFinite(value) && value >= 0, `an age in seconds, not ${value}`); return value; };
 async function insert(db, id, state, { updated = Date.now(), queuedAt = null, failedAt = null, gc = 0, leased = null } = {}) {
   await db.prepare('INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,queued_at,failed_at,gc_pending,lease) VALUES (?,?,?,?,?,?,12,?,?,?,?)')
     .bind(id, owner, captureName, state, updated, updated, queuedAt, failedAt, gc, leased).run();
@@ -114,7 +117,8 @@ test('the status route reports counts and ages, nothing that names a capture or 
 
   await (await mf.dispatchFetch('http://localhost/api/worker/claim', { method: 'POST', headers: bearer(token) })).body?.cancel();
   const afterClaim = await (await status(mf, bearer(token))).json();
-  assert.ok(afterClaim.worker_seen_age_s >= 0 && afterClaim.worker_seen_age_s <= 5, 'a GPU worker call still records its heartbeat');
+  assert.ok(await db.prepare("SELECT 1 FROM worker_health WHERE id='gpu'").first(), 'a GPU worker call still records its heartbeat');
+  assert.ok(age(afterClaim.worker_seen_age_s) <= 5);
   assert.equal(afterClaim.captures.queued, 1);
 });
 
@@ -126,9 +130,9 @@ test('every cron run records itself, and nothing else does', async () => {
   assert.ok(first && Date.now() - first.last_seen < 5000);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM worker_health WHERE id!='cron'").first()).n, 0, 'the cron is not a GPU worker');
   await db.prepare("UPDATE worker_health SET last_seen=? WHERE id='cron'").bind(Date.now() - 30 * MINUTE).run();
-  assert.ok((await (await status(mf, bearer(token))).json()).cron_run_age_s >= 30 * 60);
+  assert.ok(age((await (await status(mf, bearer(token))).json()).cron_run_age_s) >= 30 * 60);
   await runCron(mf);
-  assert.ok((await (await status(mf, bearer(token))).json()).cron_run_age_s <= 5);
+  assert.ok(age((await (await status(mf, bearer(token))).json()).cron_run_age_s) <= 5);
 });
 
 // ---- npm run smoke:prod, through a stand-in for the hosting gateway --------------------------------------
@@ -139,13 +143,15 @@ const matches = (path, patterns) => patterns.some(p => p.endsWith('*') ? path.st
 /**
  * Lets through ANONYMOUS paths and, for service clients (any client, or only those sending `serviceHeader`),
  * `/api/worker/*`; redirects everything else to sign-in. Strips the identity header unless `strip` is false.
- * Records each request it saw.
+ * Answers a path matching an `answers` pattern itself with its `[status, type, body]`. Records each request it saw.
  */
-async function startGateway(mf, { anonymous = ANONYMOUS, strip = true, serviceHeader = null } = {}) {
+async function startGateway(mf, { anonymous = ANONYMOUS, strip = true, serviceHeader = null, answers = {} } = {}) {
   const seen = [];
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, 'http://gateway').pathname;
     seen.push({ method: req.method, path, headers: { ...req.headers } });
+    const answer = Object.entries(answers).find(([pattern]) => matches(path, [pattern]))?.[1];
+    if (answer) { res.writeHead(answer[0], { 'content-type': answer[1] }).end(answer[2]); return; }
     const service = path.startsWith('/api/worker/') && (!serviceHeader || req.headers[serviceHeader[0]] === serviceHeader[1]);
     if (!service && !matches(path, anonymous)) { res.writeHead(302, { location: 'https://gateway.invalid/sign-in' }).end(); return; }
     const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !['host', 'connection'].includes(name)));
@@ -252,3 +258,22 @@ test('the smoke:prod command exits 0, 1 or 2 and never prints the token or the g
     assert.equal((await run([gateway.url], { WORKER_TOKEN: token, SPATIAL_GATEWAY_HEADERS: 'not json' })).code, 2);
   } finally { await gateway.close(); }
 });
+
+const SIGN_IN = [200, 'text/html; charset=utf-8', '<!doctype html><title>Sign in</title><h1>Sign in to continue</h1><form method="post" action="/sign-in"><input name="email"></form>'];
+for (const [name, rules, expected, detail] of [
+  ['a server error on the forged request fails F1 as inconclusive', { answers: { '/api/captures': [500, 'text/plain', 'Internal Server Error'] } }, ['forged'], /^inconclusive, HTTP 500/],
+  ['a 200 sign-in page on the forged request passes F1', { answers: { '/api/captures': SIGN_IN } }, []],
+  ["the Worker's captures list on the forged request fails F1 as a leak", { anonymous: [...ANONYMOUS, '/api/*'], strip: false }, ['forged'], /^HTTP 200 with the Worker's captures list/],
+  ['a 200 sign-in page in place of the static asset fails its check', { answers: { '/_next/static/*': SIGN_IN } }, ['/_next/static/']],
+  ['a 200 sign-in page in place of /terms fails its check', { answers: { '/terms': SIGN_IN } }, ['/terms']],
+]) {
+  test(`smoke:prod: ${name}`, async () => {
+    await runCron(site);
+    const gateway = await startGateway(site, rules);
+    try {
+      const results = await smoke(gateway.url, { token });
+      assert.deepEqual(failed(results), expected.map(text => named(results, text).name));
+      if (detail) assert.match(named(results, expected[0]).detail, detail);
+    } finally { await gateway.close(); }
+  });
+}
