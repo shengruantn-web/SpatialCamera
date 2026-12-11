@@ -74,6 +74,14 @@ export async function putWithRetry(url: string, body: Blob, mime: string, { fetc
   }
 }
 
+/**
+ * S22: whether an API response (fetched with `redirect: "manual"`) means the session is missing or expired.
+ * The API itself answers 401; in front of it, the sign-in gateway may instead redirect or serve its sign-in
+ * page. The API never redirects and always answers JSON, so either of those is the gateway.
+ */
+export const isSignedOut = (response: Pick<Response, "status" | "ok" | "type" | "headers">) =>
+  response.status === 401 || response.type === "opaqueredirect" || (response.ok && !/json/i.test(response.headers.get("content-type") ?? ""));
+
 /** Status polling backs off while nothing changes and resets on any change or user action. */
 export const POLL_MIN_MS = 2000;
 export const POLL_MAX_MS = 20000;

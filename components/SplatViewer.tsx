@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useId, useReducer, useRef, useState } from "react";
-import { Expand, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle, Glasses } from "lucide-react";
+import { Expand, Shrink, RotateCcw, Pause, Play, Move, LoaderCircle, AlertCircle, Glasses } from "lucide-react";
 import type { SplatMesh } from "@sparkjsdev/spark";
 import type { Vector3, WebGLRenderer } from "three";
 import { attemptController, describeFailure, DownloadError, EngineError, openScene, progressText, sceneOutcome, type Download, type LoadPhase } from "../lib/scene";
@@ -258,6 +258,14 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
   // S16: the VR button's state, and the engine's VR controls (null until the engine is built).
   const [xr, dispatchXr] = useReducer(xrReducer, XR_INITIAL);
   const xrControl = useRef<Engine["xr"] | null>(null);
+  // S22: a CSS full-viewport mode where the Fullscreen API is missing or refused (iOS Safari on iPhone).
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setExpanded(false); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [expanded]);
   const reload = () => { setLost(false); setGeneration(g => g + 1); };
   useEffect(() => {
     const host = container.current!;
@@ -455,7 +463,12 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     // Called inside the click: the browser grants a VR session only to a user gesture.
     void control.enter().then(result => { if (result === "failed" && xrControl.current === control) dispatchXr({ type: "failed" }); });
   };
-  return <div className="viewer" ref={frame}>
+  const toggleFullscreen = async () => {
+    if (expanded) { setExpanded(false); return; }
+    if (document.fullscreenElement) { await document.exitFullscreen().catch(() => {}); return; }
+    try { await frame.current!.requestFullscreen(); } catch { setExpanded(true); } // missing (a TypeError) or refused
+  };
+  return <div className={expanded ? "viewer viewer-expanded" : "viewer"} ref={frame}>
     <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
     <div className="viewer-canvas" ref={container}
       onFocus={event => setKeyboardFocus(event.target instanceof HTMLCanvasElement && event.target.matches(":focus-visible"))}
@@ -475,11 +488,11 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
           {state.loaded > 0 && !state.received && state.total > 0 && <progress value={state.loaded} max={state.total} aria-label="Full detail download progress" />}</div>}
       </>}
     <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && !detail && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
-      <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => { const promise = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen(); promise?.catch(() => {}); }}><Expand size={16} /></button>
+      <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => void toggleFullscreen()}>{expanded ? <Shrink size={16} /> : <Expand size={16} />}</button>
         {vr.visible && <button type="button" title={vr.label} aria-label={vr.label} aria-disabled={vr.busy || undefined} onClick={toggleVr}>{vr.busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <Glasses size={16} aria-hidden="true" />}</button>}</div>
     </div>
     {/* S16: always present, so "Entering VR…", the session and any failure are announced; on screen while VR starts or runs, or after a failure. */}
     <p role="status" className={vrNote ? `viewer-xr-note${xr.error ? " error" : ""}` : "sr-only"}>{xr.message}</p>
-    {!blocked && !vrNote && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : "Drag to orbit · Scroll to zoom · Right-drag to pan"}</div>}
+    {!blocked && !vrNote && <div className="viewer-hint" aria-hidden="true"><Move size={13} /> {keyboardFocus ? KEYBOARD_HELP : <><span className="hint-mouse">Drag to orbit · Scroll to zoom · Right-drag to pan</span><span className="hint-touch">Drag to orbit · Pinch to zoom · Two-finger drag to pan</span></>}</div>}
   </div>;
 }

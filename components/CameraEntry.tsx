@@ -37,12 +37,13 @@ const touchSnapshot = () => showCameraEntry({
   hoverNone: window.matchMedia(QUERIES[1]).matches,
   maxTouchPoints: navigator.maxTouchPoints ?? 0,
 });
-const serverSnapshot = () => false;
+// S22: unknown until hydration, when the buttons hold their space (on touch screens) but stay hidden, so they shift nothing.
+const serverSnapshot = () => null;
 const keyOf = (file: NamedFile) => `${file.name}:${file.size}`;
 const stemOf = (name: string) => name.replace(/\.[^.]*$/, "");
 
 export default function CameraEntry({ selection, disabled, onAdd }: Props) {
-  const touch = useSyncExternalStore(subscribe, touchSnapshot, serverSnapshot);
+  const touch = useSyncExternalStore<boolean | null>(subscribe, touchSnapshot, serverSnapshot);
   const [open, setOpen] = useState(false);
   const [notice, setNotice] = useState("");
   /** Photos handed to the queue that Studio has not taken in yet. */
@@ -83,8 +84,8 @@ export default function CameraEntry({ selection, disabled, onAdd }: Props) {
   function returnFocus() { requestAnimationFrame(() => guidedButton.current?.focus()); }
   function addGuided(shots: File[]) { shots.forEach(shot => unrecoverable.add(stemOf(shot.name))); enqueue(shots); }
 
-  if (!touch) return null;
-  return <div className="camera-entry">
+  if (touch === false) return null;
+  return <div className={touch ? "camera-entry" : "camera-entry camera-entry-pending"}>
     <input ref={input} type="file" accept="image/*" capture="environment" multiple className="sr-only" tabIndex={-1} aria-hidden="true" disabled={disabled}
       onChange={e => {
         const picked = Array.from(e.target.files ?? []);

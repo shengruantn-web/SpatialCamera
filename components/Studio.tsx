@@ -6,7 +6,7 @@ import { ArrowUpRight, ArrowRight, Plus, Scan, Images, X, Check, ChevronRight, C
 import SplatViewer, { type SceneSource } from "./SplatViewer";
 import { type Capture, processingStatuses, stagesFor, statusLabels } from "../lib/types";
 import { MAX_IMAGE_BYTES, MAX_IMAGES, MAX_TOTAL_BYTES, MIN_IMAGES, MAX_NAME_LENGTH, validateName /* S7 */ } from "../lib/validation";
-import { createPoller, hasActiveCapture, latestOnly, pollSignature, putWithRetry, runPool, UPLOAD_CONCURRENCY } from "../lib/client";
+import { createPoller, hasActiveCapture, isSignedOut, latestOnly, pollSignature, putWithRetry, runPool, UPLOAD_CONCURRENCY } from "../lib/client";
 import PrepWarnings from "./PrepWarnings"; // S6 capture prep
 import { useCapturePrep } from "./useCapturePrep"; // S6 capture prep
 import { useDropGuard } from "./useDropGuard"; // S6 capture prep
@@ -23,7 +23,8 @@ type Selected = { file: File; url: string };
 type ManifestImage = { id: string; name: string; bytes: number; mime: string; uploaded?: number };
 const formatBytes = (n: number) => n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/${path}`, init);
+  const response = await fetch(`/api/${path}`, { redirect: "manual", ...init });
+  if (isSignedOut(response)) throw Object.assign(new Error("You’re signed out. Sign in to see your captures."), { signedOut: true }); // S22
   const data = await response.json().catch(() => ({ error: "The server could not be reached. Please try again." })) as T & { error?: string };
   if (!response.ok) throw Object.assign(new Error(data.error ?? "Request failed."), { status: response.status }); // S7: status, so a delete can treat 404 as done
   return data;
@@ -39,6 +40,7 @@ export default function Studio() {
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
   const [serverError, setServerError] = useState("");
+  const [signedOut, setSignedOut] = useState(false); // S22: the notice offers sign-in instead of a retry
   const [captures, setCaptures] = useState<Capture[]>([]);
   const [processor, setProcessor] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -50,6 +52,8 @@ export default function Studio() {
   const fileInput = useRef<HTMLInputElement>(null);
   const splatInput = useRef<HTMLInputElement>(null);
   const guideRef = useRef<HTMLDialogElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
   const active = captures.find(c => c.id === activeId);
   const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0);
   const wake = useRef<() => void>(() => {});
@@ -76,11 +80,13 @@ export default function Studio() {
       const signature = pollSignature(captures, health.processor);
       if (order.current.accept(n)) {
         if (signature !== shown.current) { shown.current = signature; setCaptures(captures); setProcessor(health.processor); }
-        setServerError("");
+        setServerError(""); setSignedOut(false);
       }
       return { signature, active: hasActiveCapture(captures) };
     } catch (e) {
-      if (order.current.accept(n)) setServerError((e as Error).message);
+      const out = (e as { signedOut?: boolean }).signedOut === true;
+      if (order.current.accept(n)) { setServerError((e as Error).message); setSignedOut(out); }
+      if (out) return { signature: "signed-out", active: false }; // S22: no fast retries; the idle check still sees a sign-in from another tab
       return { signature: `error:${(e as Error).message}`, active: true }; // keep checking until the server answers
     }
   }, []);
@@ -213,6 +219,9 @@ export default function Studio() {
   }
   async function openCapture(capture: Capture) {
     clear(); setActiveId(capture.id); setTab("studio"); wake.current();
+    // S22: on a phone the viewer sits below the capture panel, so bring the scene (or, with none yet, the panel) into view.
+    const viewable = capture.status === "ready" || (!!capture.preview_bytes && processingStatuses.includes(capture.status));
+    requestAnimationFrame(() => (viewable ? previewRef : panelRef).current?.scrollIntoView({ block: "nearest" }));
     if (capture.status === "uploading" && capture.source_kind !== "video") { // S10: a video capture resumes in VideoUpload
       try { const detail = await api<{ images: ManifestImage[] }>(`captures/${capture.id}`); setResume({ id: capture.id, images: detail.images }); setName(capture.name); }
       catch (e) { setError((e as Error).message); }
@@ -318,9 +327,12 @@ export default function Studio() {
     </header>
     <main>
       <section className="intro"><div><div className="eyebrow"><span className="orange-dot" /> FROM PHOTOGRAPHS TO PRESENCE</div><h1>{tab === "studio" ? <>Places worth <em>keeping.</em></> : <>Your little <em>worlds.</em></>}</h1></div><p>{tab === "studio" ? <>Turn a set of photos into a world you can explore.<br />Capture the details. Keep the feeling.</> : <>Every capture, in one place.<br />Return whenever you like.</>}</p></section>
-      {serverError && <div className="notice error" role="alert"><AlertCircle size={16} />{serverError}<button onClick={() => wake.current()}>Try again</button></div>}
+      {serverError && <div className="notice error" role="alert"><AlertCircle size={16} />{serverError}{signedOut
+        // S22: a full page load, so the gateway's sign-in runs (as from the legal pages' home link).
+        // eslint-disable-next-line @next/next/no-html-link-for-pages
+        ? <a href="/">Sign in</a> : <button onClick={() => wake.current()}>Try again</button>}</div>}
       {tab === "studio" ? <div className="studio-grid">
-        <section className="capture-panel" aria-label="Create a capture">
+        <section className="capture-panel" aria-label="Create a capture" ref={panelRef}>
           <div className="panel-heading"><span className="step-number">01</span><h2>{processing ? "Your capture" : resume || (videoResume && !videoMode) ? "Resume your upload" : videoMode ? "Start with a video" : "Start with your photos"}</h2>{(files.length > 0 || active) && !busy && <button className="icon-button" aria-label="Start a new capture" title="Start a new capture" onClick={clear}><Plus size={18} /></button>}</div>
           {processing ? <div className="job-panel">
             <div className={`job-symbol ${active.status === "ready" ? "success" : ""}`}>{active.status === "ready" ? <Check size={28} /> : active.status === "failed" ? <AlertCircle size={28} /> : <Layers size={28} />}</div>
@@ -353,7 +365,7 @@ export default function Studio() {
           </>}
           <div className="processor-note"><span className={`status-dot ${processor ? "online" : ""}`} /><div>{processor ? "Processor connected" : "Processor not connected"}<small>{processor ? "Captures are processed on the server." : "You can save photos now and process them later."}</small></div></div>
         </section>
-        <section className="preview-panel" aria-label="3D scene preview"><SplatViewer source={displaySource} /><div className="preview-caption"><div><span className="step-number">02</span><span>{displaySource.sample ? "A photograph you can move around." : "A new way to revisit your capture."}</span></div><button className="text-button" onClick={() => splatInput.current?.click()}>Open a splat <ArrowUpRight size={15} /></button></div>
+        <section className="preview-panel" aria-label="3D scene preview" ref={previewRef}><SplatViewer source={displaySource} /><div className="preview-caption"><div><span className="step-number">02</span><span>{displaySource.sample ? "A photograph you can move around." : "A new way to revisit your capture."}</span></div><button className="text-button" onClick={() => splatInput.current?.click()}>Open a splat <ArrowUpRight size={15} /></button></div>
           <input ref={splatInput} type="file" accept=".ply,.spz,.splat,.ksplat" className="sr-only" tabIndex={-1} aria-label="Open an existing splat" onChange={e => { const file = e.target.files?.[0]; if (file) { if (file.size > 100 * 1024 * 1024) setError("Choose a splat smaller than 100 MB for this prototype."); else { setActiveId(null); setSource({ file, name: file.name.replace(/\.[^.]+$/, "") }); setError(""); } } e.target.value = ""; }} />
           <div className="capture-tip"><span className="tip-icon"><Footprints size={20} strokeWidth={1.4} /></span><div><strong>A little movement makes all the difference.</strong><p>Walk around your subject. Keep photos sharp, overlapping, and taken in consistent light.</p></div><button aria-label="Read capture tips" onClick={() => setGuide(true)}><ArrowUpRight size={19} /></button></div>
         </section>

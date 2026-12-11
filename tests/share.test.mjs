@@ -385,7 +385,7 @@ test('the PLY download is served only with the owner opt-in', async () => {
   const download = await pub(`/s/${token}/download`);
   assert.equal(download.status, 200);
   assert.deepEqual(Buffer.from(await download.arrayBuffer()), plyBytes);
-  assert.equal(download.headers.get('content-disposition'), 'attachment; filename="spatial-capture.ply"');
+  assert.equal(download.headers.get('content-disposition'), 'attachment; filename="Garden wall.ply"');
   assert.equal(download.headers.get('cache-control'), 'private, no-store');
   await api(`captures/${id}/shares/${share.id}`, { method: 'PATCH', body: { allow_download: false } });
   assert.equal((await pub(`/s/${token}/download`)).status, 404);

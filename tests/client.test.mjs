@@ -256,3 +256,17 @@ test('a poll that throws keeps polling at the fastest rate instead of stopping f
   await woke; // resolves: a throwing poll never surfaces as an unhandled rejection from tick()
   h.poller.stop();
 });
+
+test('a 401, a gateway redirect or a gateway sign-in page means signed out; API answers do not (S22)', () => {
+  const answer = (status, type = 'basic', contentType = 'application/json') =>
+    ({ status, ok: status >= 200 && status < 300, type, headers: new Headers(contentType ? { 'content-type': contentType } : {}) });
+  assert.equal(client.isSignedOut(answer(401)), true);
+  assert.equal(client.isSignedOut(answer(401, 'basic', 'text/html')), true);
+  assert.equal(client.isSignedOut(answer(0, 'opaqueredirect', null)), true);
+  assert.equal(client.isSignedOut(answer(200, 'basic', 'text/html; charset=utf-8')), true);
+  assert.equal(client.isSignedOut(answer(200, 'basic', null)), true);
+  assert.equal(client.isSignedOut(answer(200)), false);
+  assert.equal(client.isSignedOut(answer(404)), false);
+  assert.equal(client.isSignedOut(answer(403)), false);
+  assert.equal(client.isSignedOut(answer(503, 'basic', 'text/html')), false);
+});

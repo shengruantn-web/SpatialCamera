@@ -190,7 +190,7 @@ test('parts: owner-only, numbers bounded by the declared size, exact sizes, MP4/
   const owned = await request(`captures/${id}/video?download`);
   assert.equal(owned.status, 200);
   assert.equal(owned.headers.get('content-type'), 'video/quicktime');
-  assert.match(owned.headers.get('content-disposition'), /spatial-capture\.mov/);
+  assert.equal(owned.headers.get('content-disposition'), 'attachment; filename="Garden walk.mov"');
   assert.equal(Buffer.from(await owned.arrayBuffer()).length, length);
   assert.equal((await request(`captures/${id}/images/x`, 'PUT', file.subarray(0, 100))).status, 404, 'a video capture takes no photos');
   assert.equal((await request(`captures/${id}`, 'DELETE')).status, 200);

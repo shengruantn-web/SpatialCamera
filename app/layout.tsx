@@ -5,6 +5,7 @@ import "./camera.css"; // S9 phone camera
 import "./video.css"; // S10 video captures
 import "./metrics.css"; // S15 capture stats
 import "./legal.css"; // S19 privacy and terms
+import "./phones.css"; // S22 phones and sessions
 
 export const metadata: Metadata = {
   title: "Spatial Camera — Places worth keeping",

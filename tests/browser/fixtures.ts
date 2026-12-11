@@ -65,6 +65,16 @@ export async function openStudio(page: Page) {
   await polled;
 }
 
+/** Chooses 12 small PNG photos, the fewest a capture accepts (lib/validation.ts MIN_IMAGES), in the Studio's picker. */
+export async function choosePhotos(page: Page) {
+  const png = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement('canvas'); canvas.width = 32; canvas.height = 32;
+    const context = canvas.getContext('2d')!; context.fillStyle = '#74856a'; context.fillRect(0, 0, 32, 32);
+    return canvas.toDataURL('image/png').split(',')[1];
+  }), 'base64');
+  await page.getByLabel('Choose capture photos').setInputFiles(Array.from({ length: 12 }, (_, i) => ({ name: `fixture-${i}.png`, mimeType: 'image/png', buffer: png })));
+}
+
 /** A small, asymmetric Gaussian PLY: three coloured clusters at different places, so any turn changes the picture. */
 export function syntheticPly(count: number) {
   const names = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];

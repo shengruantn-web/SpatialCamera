@@ -1,0 +1,13 @@
+/* S22 phones and sessions. */
+/* Touch screens get the touch gestures in the viewer hint (components/SplatViewer.tsx). */
+.hint-touch{display:none}
+@media(pointer:coarse){.hint-mouse{display:none}.hint-touch{display:inline}}
+/* The viewer's fullscreen fallback where the Fullscreen API is missing or refused (iOS Safari on iPhone). */
+.viewer.viewer-expanded{position:fixed;inset:0;z-index:1000;height:auto;border-radius:0}
+/* The signed-out notice's sign-in link takes the place of its retry button (components/Studio.tsx). */
+.notice a{margin-left:auto;text-decoration:underline;white-space:nowrap}
+/* Mobile CLS: the camera buttons' space is held until hydration shows them (components/CameraEntry.tsx), and
+   on phones the heading breaks before its last word in every font, so the web font's swap moves nothing below it. */
+.camera-entry-pending{display:none}
+@media(pointer:coarse){.camera-entry-pending{display:grid;visibility:hidden}}
+@media(max-width:720px){.intro h1 em{display:block}}

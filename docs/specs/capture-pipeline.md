@@ -43,6 +43,8 @@ Invariants:
 
 All routes require the `oai-authenticated-user-email` header (or `LOCAL_DEV` on localhost). Mutations reject cross-origin requests.
 
+S22: without an identity the API answers 401 JSON. The sign-in gateway in front of it may instead redirect or serve its sign-in page. The Studio fetches with `redirect: "manual"` and reads all three as signed out (`isSignedOut`). It then shows "You’re signed out" with a **Sign in** link, a full page load of `/` that the gateway's sign-in handles. It stops polling fast and checks again only at the idle interval.
+
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/health` | `{ storage, processor }`; processor = worker seen in last 90 s |
@@ -57,7 +59,7 @@ All routes require the `oai-authenticated-user-email` header (or `LOCAL_DEV` on 
 | DELETE | `/api/captures/:id/video/upload?upload=` | S10: abort the current upload → `{ ok }` |
 | GET | `/api/captures/:id/video[?download]` | S10: the stored video, for its owner only. 404 once it has been deleted (§7.11) |
 | GET | `/api/captures/:id/scene?v=<ready_at>` | What the viewer loads when `ready`: the SPZ if the attempt published one, otherwise the PLY. `X-Splat-Format: spz\|ply`. S18a: always `private, no-cache` with the object's ETag; a matching `If-None-Match` gets a bodiless 304 after the owner check (§7.6). `v` only keeps each result's URL distinct. S12: `&lod=0` serves the coarse LOD published with the scene instead (SPZ, same caching), 404 when the attempt sent none; any other `lod` is 400 (§7.13) |
-| GET | `/api/captures/:id/result.ply[?download]` | The PLY archive (full precision) when `ready`, read from `result_key`; `?download` adds `Content-Disposition: attachment` |
+| GET | `/api/captures/:id/result.ply[?download]` | The PLY archive (full precision) when `ready`, read from `result_key`; `?download` adds `Content-Disposition: attachment`, named after the capture (S22) |
 | GET | `/api/captures/:id/preview?v=` | S11: the attempt's fast preview (SPZ, `X-Splat-Format: spz`) while the capture is `previewing`…`exporting` and the worker stored one; otherwise 404. Always `private, no-store`. `preview_bytes` on the capture says whether it exists (§7.12) |
 | PATCH | `/api/captures/:id` | (S7) Rename: `{ name }`, trimmed, 1–80 characters (the create rule, `validateName`), else 400 → `{ capture }`. Any state but `deleting`; `updated_at` is not changed (it is the lease clock) |
 | DELETE | `/api/captures/:id` | (S7) Delete the capture, its photos and its results (§7.10). 409 while `aligning`/`training`/`exporting` hold a live lease; 200 `{ deleted: true }` once every object is gone (the hidden tombstone row stays until the grace window ends); 202 `{ deleted: true, pending: true }` when the cron finishes a large capture (it is already hidden) |
@@ -85,7 +87,7 @@ S8 public share routes (ADR-0010, §7.9). These carry no gateway identity: the t
 | GET | `/s/:token/embed` | The viewer alone, for an `<iframe>` on any site. Counts a view |
 | GET | `/s/:token/info` | `{ name, format, scene_bytes, lod_bytes, download, download_bytes }` for those pages (S12: `lod_bytes` is null without a coarse LOD). S18a: `format`, `scene_bytes` and `lod_bytes` are null when the link has no scene to show (a PLY-only capture on a link without the download) |
 | GET | `/s/:token/scene` | The SPZ, or the PLY only when the capture has no SPZ **and** the link allows the download (S18a); otherwise 404. `X-Splat-Format: spz\|ply`; `private, no-cache` + ETag. S12: `?lod=0` serves the coarse LOD (SPZ, same caching); 404 when there is none, when the link has no scene (S18a), or for any other `lod` (§7.13) |
-| GET | `/s/:token/download` | The PLY as an attachment, only when the owner allowed downloads on this link; otherwise 404 |
+| GET | `/s/:token/download` | The PLY as an attachment named after the capture (S22), only when the owner allowed downloads on this link; otherwise 404 |
 
 ## 3. Worker API
 
