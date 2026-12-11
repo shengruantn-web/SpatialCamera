@@ -78,7 +78,7 @@ export function isVideo(bytes: Uint8Array) {
  * structure up to the first image data is walked, and that data must exist. JPEG: SOI, then length-checked
  * segments with exactly one frame header (SOF, as libjpeg requires) before the first scan (SOS), which
  * must be followed by entropy-coded data. EOI is not required (motion photos append data after it).
- * PNG: the signature, a 13-byte IHDR first, then whole chunks up to the first IDAT.
+ * PNG: the signature, a 13-byte IHDR first, then whole chunks up to the first non-empty IDAT.
  */
 export function photoSize(bytes: Uint8Array, mime: string): ImageSize | null {
   return mime === "image/jpeg" ? jpegFrame(bytes) : mime === "image/png" ? pngFrame(bytes) : null;
@@ -102,7 +102,8 @@ function jpegFrame(b: Uint8Array): ImageSize | null {
       size = { height: (b[i + 3] << 8) | b[i + 4], width: (b[i + 5] << 8) | b[i + 6] };
       if (!size.width || !size.height) return null;
     }
-    if (marker === 0xda) return size && i + length < b.length ? size : null;
+    // The scan's first byte must be entropy-coded data: 0xFF starts a marker unless a stuffed 0x00 follows.
+    if (marker === 0xda) return size && i + length < b.length && (b[i + length] !== 0xff || b[i + length + 1] === 0x00) ? size : null;
     i += length;
   }
   return null;
@@ -118,7 +119,8 @@ function pngFrame(b: Uint8Array): ImageSize | null {
   for (let at = 8; at + 12 <= b.length;) {
     const length = view.getUint32(at);
     if (length > 0x7fffffff || at + 12 + length > b.length) return null;
-    if (type(at + 4) === "IDAT") return length ? { width, height } : null;
+    // The PNG spec allows zero-length IDAT chunks; the image data starts at the first non-empty one.
+    if (type(at + 4) === "IDAT" && length) return { width, height };
     if (type(at + 4) === "IEND") return null;
     at += 12 + length;
   }

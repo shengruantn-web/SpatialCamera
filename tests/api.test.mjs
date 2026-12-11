@@ -1276,33 +1276,43 @@ async function captureOf(who, photos = []) {
   return { capture, photos: all.map(([name, bytes, mime], i) => ({ name, bytes, mime, image: capture.images[i] })) };
 }
 const putPhoto = (who, id, image, bytes) => request(`captures/${id}/images/${image.id}`, 'PUT', bytes, as(who));
-/** A JPEG with a baseline frame header of the given size and a scan with data after it: structure only, nothing decodable. */
-function jpegOf(width, height) {
+/** A JPEG with a baseline frame header of the given size and a scan with `scan` after it: structure only, nothing decodable. */
+function jpegOf(width, height, scan = [0x12, 0x34]) {
   const sof = [0xff, 0xc0, 0x00, 0x11, 8, height >> 8, height & 255, width >> 8, width & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
   const sos = [0xff, 0xda, 0x00, 0x0c, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3f, 0x00];
-  return Buffer.from([0xff, 0xd8, ...sof, ...sos, 0x12, 0x34, 0xff, 0xd9]);
+  return Buffer.from([0xff, 0xd8, ...sof, ...sos, ...scan, 0xff, 0xd9]);
 }
-/** A PNG with the given IHDR size and (optionally) one IDAT chunk. CRCs are not checked, so they are zero. */
-function pngOf(width, height, { idat = true } = {}) {
+/** A PNG with the given IHDR size and these IDAT chunks (default: one with data). CRCs are not checked, so they are zero. */
+function pngOf(width, height, { idats = [Buffer.from([0x78, 0x9c, 0x03, 0x00])] } = {}) {
   const chunk = (type, data) => { const out = Buffer.alloc(12 + data.length); out.writeUInt32BE(data.length, 0); out.write(type, 4, 'latin1'); data.copy(out, 8); return out; };
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6;
-  return Buffer.concat([png.subarray(0, 8), chunk('IHDR', ihdr), ...(idat ? [chunk('IDAT', Buffer.from([0x78, 0x9c, 0x03, 0x00]))] : []), chunk('IEND', Buffer.alloc(0))]);
+  return Buffer.concat([png.subarray(0, 8), chunk('IHDR', ihdr), ...idats.map(data => chunk('IDAT', data)), chunk('IEND', Buffer.alloc(0))]);
 }
 
 test('S18a (F3): a photo must be a whole JPEG or PNG within the 50 MP decode cap', async () => {
   const who = 'photo-checks@example.invalid';
   const camera = readFileSync('tests/fixtures/rotated-exif6.jpg');
+  const sos = camera.indexOf(Buffer.from([0xff, 0xda]));
+  const scanStart = sos + 2 + camera.readUInt16BE(sos + 2);
   const refused = [
     ['four-bytes.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0]), 'image/jpeg', /not a readable JPEG photo/],
-    ['no-scan.jpg', camera.subarray(0, camera.indexOf(Buffer.from([0xff, 0xda]))), 'image/jpeg', /not a readable JPEG photo/],
+    ['no-scan.jpg', camera.subarray(0, sos), 'image/jpeg', /not a readable JPEG photo/],
+    ['cut-after-scan-header.jpg', Buffer.concat([camera.subarray(0, scanStart), Buffer.from([0xff, 0xd9])]), 'image/jpeg', /not a readable JPEG photo/],
+    ['no-scan-data.jpg', jpegOf(16, 16, []), 'image/jpeg', /not a readable JPEG photo/],
     ['no-frame.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 1, 1, 0x00, 0x00, 0x3f, 0x00, 0x12, 0xff, 0xd9]), 'image/jpeg', /not a readable JPEG photo/],
     ['huge.jpg', jpegOf(8000, 8000), 'image/jpeg', /8000 × 8000 pixels \(64 MP\), over the 50 MP limit/],
     ['huge.png', pngOf(10000, 10000), 'image/png', /10000 × 10000 pixels \(100 MP\), over the 50 MP limit/],
-    ['no-data.png', pngOf(16, 16, { idat: false }), 'image/png', /not a readable PNG photo/],
+    ['no-data.png', pngOf(16, 16, { idats: [] }), 'image/png', /not a readable PNG photo/],
+    ['only-empty-data.png', pngOf(16, 16, { idats: [Buffer.alloc(0), Buffer.alloc(0)] }), 'image/png', /not a readable PNG photo/],
     ['jpeg-named-png.png', camera, 'image/png', /not a readable PNG photo/],
   ];
-  const accepted = [['camera.jpg', camera, 'image/jpeg'], ['at-the-limit.jpg', jpegOf(10000, 5000), 'image/jpeg'], ['small.png', pngOf(640, 480), 'image/png']];
+  const accepted = [
+    ['camera.jpg', camera, 'image/jpeg'], ['at-the-limit.jpg', jpegOf(10000, 5000), 'image/jpeg'], ['small.png', pngOf(640, 480), 'image/png'],
+    // 0xFF 0x00 is a stuffed data byte, not a marker; the PNG spec allows zero-length IDAT chunks.
+    ['stuffed-scan.jpg', jpegOf(16, 16, [0xff, 0x00, 0x12]), 'image/jpeg'],
+    ['empty-then-data.png', pngOf(16, 16, { idats: [Buffer.alloc(0), Buffer.from([0x78, 0x9c, 0x03, 0x00])] }), 'image/png'],
+  ];
   const { capture, photos } = await captureOf(who, [...refused, ...accepted]);
   for (const [index, [name, , , message]] of refused.entries()) {
     const response = await putPhoto(who, capture.id, photos[index].image, photos[index].bytes);
@@ -1312,7 +1322,7 @@ test('S18a (F3): a photo must be a whole JPEG or PNG within the 50 MP decode cap
   assert.deepEqual(await listKeys(`${capture.id}/`), [], 'nothing refused is stored');
   for (const { name, bytes, image } of photos.slice(refused.length)) assert.equal((await putPhoto(who, capture.id, image, bytes)).status, 200, name);
   const { capture: row } = await (await request(`captures/${capture.id}`, 'GET', null, as(who))).json();
-  assert.equal(row.uploaded_count, 12 - refused.length);
+  assert.equal(row.uploaded_count, photos.length - refused.length);
 });
 
 test('S18a (F4): concurrent PUTs of one photo leave exactly the object its row references', async () => {
@@ -1408,8 +1418,9 @@ test('S18a (F6): a result PLY must be binary little-endian Gaussian, exactly as 
 
 test('S18a (F2): an owner may have 10 captures uploading or processing at once', async () => {
   const who = 'busy-owner@example.invalid';
-  const ids = [];
-  for (let i = 0; i < 9; i++) ids.push((await captureOf(who)).capture.id);
+  const made = [];
+  for (let i = 0; i < 9; i++) made.push(await captureOf(who));
+  const ids = made.map(({ capture }) => capture.id);
   // The cap is inside the INSERT, so concurrent creates cannot both take the last slot.
   const racing = await Promise.all(Array.from({ length: 3 }, () => request('captures', 'POST', manifest(), as(who))));
   assert.deepEqual(racing.map(r => r.status).sort(), [201, 409, 409]);
@@ -1425,6 +1436,8 @@ test('S18a (F2): an owner may have 10 captures uploading or processing at once',
   assert.equal((await request('captures', 'POST', manifest(), as('someone-else@example.invalid'))).status, 201);
   assert.equal((await request(`captures/${ids[0]}`, 'DELETE', null, as(who))).status, 200);
   await db.prepare("UPDATE captures SET status='ready' WHERE id=?").bind(ids[1]).run();
+  // ids[2] is complete before it fails, so only the quota can refuse its retry.
+  for (const { image, bytes } of made[2].photos) assert.equal((await putPhoto(who, ids[2], image, bytes)).status, 200);
   await db.prepare("UPDATE captures SET status='failed' WHERE id=?").bind(ids[2]).run();
   for (let i = 0; i < 3; i++) assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 201);
   assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 409);
@@ -1433,8 +1446,13 @@ test('S18a (F2): an owner may have 10 captures uploading or processing at once',
   assert.equal(resubmit.status, 409);
   assert.match((await resubmit.json()).error, /^You already have 10 captures/);
   assert.equal((await db.prepare('SELECT status FROM captures WHERE id=?').bind(ids[2]).first()).status, 'failed');
+  // Deleting an uploading capture frees a slot, and the same retry is queued.
+  assert.equal((await request(`captures/${ids[3]}`, 'DELETE', null, as(who))).status, 200);
+  const retried = await request(`captures/${ids[2]}/submit`, 'POST', null, as(who));
+  assert.equal(retried.status, 200);
+  assert.deepEqual(await retried.json(), { status: 'queued' });
   // Clean up: nothing of this owner stays active for later tests.
-  await db.prepare("UPDATE captures SET status='failed' WHERE owner=? AND status='uploading'").bind(who).run();
+  await db.prepare("UPDATE captures SET status='failed' WHERE owner=? AND status IN ('uploading','queued')").bind(who).run();
 });
 
 test('S18a (F2): an owner may keep at most 20 GB', async () => {
