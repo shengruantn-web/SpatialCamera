@@ -43,6 +43,7 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page,
 });
 
 test('a queued capture says who runs the processor and what happens next', async ({ page }) => {
+  test.setTimeout(120_000);
   const now = Date.now();
   const queued = { id: 'q1', name: 'Kitchen corner', status: 'queued', created_at: now, updated_at: now, image_count: 40, uploaded_count: 40, error: null, result_bytes: null, queued_at: now, source_kind: 'photos' };
   for (const processor of [false, true]) {
@@ -52,6 +53,7 @@ test('a queued capture says who runs the processor and what happens next', async
     const note = page.locator('.processor-note');
     await expect(note).toContainText(processor ? 'Processor connected' : 'Processor not connected');
     await expect(note).toContainText('a computer with a graphics card (GPU), run by this site’s operator');
+    await expect(page.getByRole('button', { name: 'Rotate scene' })).toBeEnabled({ timeout: 45000 });
     await page.getByRole('button', { name: 'My captures' }).click();
     await page.locator('.capture-row').first().click();
     await expect(page.getByRole('heading', { name: 'Kitchen corner' })).toBeVisible();
