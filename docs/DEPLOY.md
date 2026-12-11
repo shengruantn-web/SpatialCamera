@@ -185,7 +185,9 @@ The command exits 0 on success and 1 on any failure. It never prints the token o
 
 ### 11. Run the worker (GPU operator)
 
-- Apple Silicon: `npm run setup:mac`, then `npm run worker:mac -- --url "$SPATIAL_URL"`. The token comes from `.dev.vars` (README, "Apple Silicon").
+[WORKER.md](WORKER.md) takes a processor owner through each step, including running the worker as a service and updating it.
+
+- Apple Silicon: `npm run setup:mac`, then `npm run worker:mac -- --url "$SPATIAL_URL"`. The token comes from `.dev.vars` (README, "Apple Silicon"). Put the site's token there before setup, or setup writes a random one that the site rejects.
 - Linux with CUDA: `python3 gpu-worker/worker.py --iterations 7000` (README, "GPU worker").
 
 *Worked when* `python3 gpu-worker/worker.py --status` shows `worker_seen_age_s` under 30, and a signed-in owner sees "Processor connected" in the Studio.
