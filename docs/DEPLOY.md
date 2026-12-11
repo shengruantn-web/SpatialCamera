@@ -282,13 +282,13 @@ The next cron runs collect them, keeping the published PLY, SPZ and LOD. *Worked
 If a capture gives up again, read the error logged before its "gave up" line (`Attempt garbage collection failed <id> …`), fix that cause and reset it again. If the cause cannot be fixed, clean up by hand:
 
 ```sql
-SELECT status, updated_at, result_key, spz_key, lod_key, source_kind, keep_video FROM captures WHERE id = '<id>';
+SELECT status, updated_at, datetime(updated_at / 1000, 'unixepoch') AS updated_utc, result_key, spz_key, lod_key, source_kind, keep_video FROM captures WHERE id = '<id>';
 ```
 
-In the R2 bucket's object browser in the Cloudflare dashboard, delete the objects under `<id>/attempts/` except these:
+If the status is no longer `ready` or `failed`, the owner has retried or deleted the capture: stop, as that cleans up on its own. Otherwise, in the R2 bucket's object browser in the Cloudflare dashboard, delete the objects under `<id>/attempts/` except these:
 
 - `ready`: keep `result_key`, `spz_key` and `lod_key`. A `result_key` ending in `/result.ply` with an empty `spz_key` also keeps the `result.spz` beside it. For a `video` capture with `keep_video` 0, also delete everything under `<id>/video/`.
-- `failed`: keep nothing.
+- `failed`: keep every object uploaded after `updated_at`, as the cron's collector does, since a retry started after you read the row may be storing it. `updated_utc` is that moment in UTC to the second, so compare in UTC and keep objects from that second too.
 
 Then mark it collected. `<status>` and `<updated_at>` are the values you read. As in the cron's collector, the update then changes nothing if the owner retried the capture meanwhile, even if that retry has already failed again (the retry's own collection takes over):
 
