@@ -17,9 +17,12 @@ export async function openScene(url: string, signal: AbortSignal, onBytes: (load
   try { response = await fetcher(url, { signal }); }
   catch (error) { throw new DownloadError(String(error)); }
   if (!response.ok || !response.body) throw new DownloadError(`HTTP ${response.status}`);
-  // Content-Length counts encoded bytes; with a Content-Encoding the stream yields more than that.
+  // Content-Length counts the bytes as sent, but the stream yields them decoded, so the two agree only for a
+  // response that is not encoded. A cross-origin response (the sample on sparkjs.dev, which gzips it) shows its
+  // Content-Length but CORS hides its Content-Encoding, so its length is never taken as the body's. A
+  // cross-origin body cut short still fails: the browser errors its stream when the connection ends early.
   const length = Number(response.headers.get("content-length"));
-  const total = !response.headers.get("content-encoding") && Number.isFinite(length) && length > 0 ? length : 0;
+  const total = response.type !== "cors" && !response.headers.get("content-encoding") && Number.isFinite(length) && length > 0 ? length : 0;
   // Spark picks its decoder from the file name; the scene route says which format it served.
   const format = response.headers.get("x-splat-format") ?? new URL(url, globalThis.location?.href ?? "http://localhost/").pathname.match(/\.(\w+)$/)?.[1] ?? "ply";
   const reader = response.body.getReader();
