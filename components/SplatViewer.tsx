@@ -238,7 +238,7 @@ function discard(mesh: SplatMesh) {
 // `phase` (S12): what is downloading; "detail" while a coarse LOD is on screen and the full scene loads behind it.
 type ViewState = { loading: boolean; error: string; retry: boolean; count: number; loaded: number; total: number; received: boolean; notice: string; phase: LoadPhase };
 const opening: ViewState = { loading: true, error: "", retry: false, count: 0, loaded: 0, total: 0, received: false, notice: "", phase: "scene" };
-const FALLBACK_NOTICE = "The compact SPZ could not be decoded, so the full PLY is loading instead (a larger download).";
+const FALLBACK_NOTICE = "The compressed copy (SPZ) could not be opened, so the full-detail file (PLY) is loading instead. It is a larger download.";
 
 export default function SplatViewer({ source }: { source: SceneSource }) {
   const container = useRef<HTMLDivElement>(null);
@@ -469,7 +469,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
     try { await frame.current!.requestFullscreen(); } catch { setExpanded(true); } // missing (a TypeError) or refused
   };
   return <div className={expanded ? "viewer viewer-expanded" : "viewer"} ref={frame}>
-    <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "GAUSSIAN SPLAT"}</span></div>
+    <div className="viewer-top"><span><span className="live-dot" /> INTERACTIVE 3D</span><span>{source.sample ? "SAMPLE SCENE" : source.preview ? "QUICK PREVIEW" : "3D SPLAT"}</span></div>
     <div className="viewer-canvas" ref={container}
       onFocus={event => setKeyboardFocus(event.target instanceof HTMLCanvasElement && event.target.matches(":focus-visible"))}
       onBlur={() => setKeyboardFocus(false)}
@@ -487,7 +487,7 @@ export default function SplatViewer({ source }: { source: SceneSource }) {
         {detail && <div className="viewer-detail"><span role="status">{state.notice && <span className="viewer-notice">{state.notice} </span>}<span className="sr-only">{spoken}</span><span aria-hidden="true">{message}</span></span>
           {state.loaded > 0 && !state.received && state.total > 0 && <progress value={state.loaded} max={state.total} aria-label="Full detail download progress" />}</div>}
       </>}
-    <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && !detail && state.notice && <> · Showing the full PLY (the SPZ could not be decoded)</>}</p></div>
+    <div className="viewer-bottom"><div><h3>{source.name}</h3><p>{source.sample ? <>Viewer sample by <a href="https://sparkjs.dev/" target="_blank" rel="noreferrer">Spark ↗</a></> : source.caption ?? "Your captured world"}{state.count > 0 && <> · {(state.count / 1000).toFixed(0)}k splats</>}{!state.loading && !detail && state.notice && <> · Showing the full-detail PLY, as the compressed SPZ could not be opened</>}</p></div>
       <div className="viewer-tools"><button disabled={blocked} title={rotating ? "Pause rotation" : "Rotate scene"} aria-label={rotating ? "Pause rotation" : "Rotate scene"} onClick={() => { controls.current?.rotate(!rotating); setRotating(!rotating); }}>{rotating ? <Pause size={16} /> : <Play size={16} />}</button><button disabled={blocked} title="Reset view" aria-label="Reset view" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button><button title="Fullscreen" aria-label="Fullscreen" onClick={() => void toggleFullscreen()}>{expanded ? <Shrink size={16} /> : <Expand size={16} />}</button>
         {vr.visible && <button type="button" title={vr.label} aria-label={vr.label} aria-disabled={vr.busy || undefined} onClick={toggleVr}>{vr.busy ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <Glasses size={16} aria-hidden="true" />}</button>}</div>
     </div>

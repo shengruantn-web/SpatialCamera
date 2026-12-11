@@ -109,6 +109,6 @@ export function describeFailure(error: unknown, hasFallback: boolean): { error: 
   if (error instanceof EngineError) return { retry: false, error: "This browser could not start WebGL2. Try a browser with hardware acceleration enabled." };
   return {
     retry: false,
-    error: hasFallback ? "Neither the compact SPZ nor the full PLY of this scene could be decoded." : "This scene could not be decoded. The file may be damaged or in an unsupported format.",
+    error: hasFallback ? "Neither the compressed copy (SPZ) nor the full-detail file (PLY) of this scene could be opened." : "This scene could not be decoded. The file may be damaged or in an unsupported format.",
   };
 }
