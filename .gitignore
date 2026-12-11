@@ -43,6 +43,7 @@ playwright-report/
 # typescript
 next-env.d.ts
 /dist/
+/.vinext/
 /.wrangler/
 /.local/
 # Brush (Burn) autotune cache, written to the worker's working directory

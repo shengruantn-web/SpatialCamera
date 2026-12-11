@@ -12,7 +12,7 @@ export default defineConfig({
   forbidOnly: ci, retries: ci ? 1 : 0,
   reporter: ci ? [['list'], ['github'], ['html', { open: 'never' }]] : 'list',
   webServer: {
-    command: `npm run dev -- --hostname 127.0.0.1 --port ${port}`, url: baseURL, timeout: 120_000,
+    command: `npm run dev -- --host 127.0.0.1 --port ${port}`, url: baseURL, timeout: 120_000,
     // Reuse only a developer's own `npm run dev` on the default port. In CI, or on a port chosen with
     // PLAYWRIGHT_PORT, a server already listening may be another checkout's code: fail instead of testing it.
     reuseExistingServer: !ci && !process.env.PLAYWRIGHT_PORT,

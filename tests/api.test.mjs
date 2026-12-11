@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { gzipSync } from 'node:zlib';
 import { applyMigrations, migrate, readMigrations } from '../db/migrate.mjs';
 
@@ -18,7 +18,7 @@ async function worker(path, method, data, lease) {
 }
 // Mirrors worker/index.ts: fetch → handleApi, scheduled (Cron Trigger) → handleScheduled.
 let script;
-const newMiniflare = () => new Miniflare({ modules: true, script, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings: { WORKER_TOKEN: token } });
+const newMiniflare = () => new Miniflare(convertV4MiniflareOptions({ modules: true, script, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings: { WORKER_TOKEN: token } }));
 before(async () => {
   const result = await build({ stdin: { contents: `import {handleApi, handleScheduled, collectAttemptGarbage} from "./worker/api.ts";
     // Test-only fault injection: "x-test-r2-put" makes BUCKET.put fail like a transient R2 error.

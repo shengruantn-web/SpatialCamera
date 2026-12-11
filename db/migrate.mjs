@@ -95,10 +95,10 @@ export async function applyMigrations(db, dir = MIGRATIONS_DIR) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { Miniflare } = await import("miniflare");
+  const { Miniflare, convertV4MiniflareOptions } = await import("miniflare");
   const flag = process.argv.indexOf("--persist");
   const persistRoot = resolve(flag > -1 ? process.argv[flag + 1] : ".wrangler/state/v3");
-  const mf = new Miniflare({ modules: true, script: "export default { fetch() { return new Response(null, { status: 204 }); } }", compatibilityDate: "2026-01-01", d1Databases: { DB: LOCAL_DATABASE_ID }, defaultPersistRoot: persistRoot });
+  const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: "export default { fetch() { return new Response(null, { status: 204 }); } }", compatibilityDate: "2026-01-01", d1Databases: { DB: LOCAL_DATABASE_ID }, resourcePersistencePath: persistRoot }));
   try {
     const { applied, adopted } = await migrate(await mf.getD1Database("DB"));
     if (adopted.length) console.log(`Recorded ${adopted.join(", ")} as applied (schema already present) in ${persistRoot}`);

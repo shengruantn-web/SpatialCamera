@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { gzipSync } from 'node:zlib';
 import { applyMigrations } from '../db/migrate.mjs';
 
@@ -48,7 +48,7 @@ before(async () => {
       if (isSharePath(url.pathname)) return handleSharePublic(request, scoped, async () => new Response('<!doctype html><title>page</title>', { headers: { 'Content-Type': 'text/html' } }));
       return new Response('not found', { status: 404 });
     } };`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser' });
-  mf = new Miniflare({ modules: true, script: result.outputFiles[0].text, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings: { WORKER_TOKEN: token, SHARE_RATE_LIMIT: '100000' } });
+  mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: result.outputFiles[0].text, compatibilityDate: '2026-01-01', d1Databases: ['DB'], r2Buckets: ['BUCKET'], bindings: { WORKER_TOKEN: token, SHARE_RATE_LIMIT: '100000' } }));
   db = await mf.getD1Database('DB');
   bucket = await mf.getR2Bucket('BUCKET');
   await applyMigrations(db);

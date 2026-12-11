@@ -2,7 +2,7 @@
  * This chunk contains libheif 1.23.5 (https://github.com/strukturag/libheif) and libde265 1.0.15
  * (https://github.com/strukturag/libde265), both under the GNU Lesser General Public License v3,
  * built by libheif-js 1.23.5 (https://github.com/catdad-experiments/libheif-js). The compiled
- * decoder is the separate file libheif-*.wasm next to this one and can be replaced with your own
+ * decoder is the separate file /_next/static/libheif-*.wasm and can be replaced with your own
  * build. Licence text, source links and replacement steps: /third-party-notices.txt
  */
 /**
