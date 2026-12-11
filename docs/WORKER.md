@@ -28,7 +28,7 @@ Speed, measured on an idle M1 Pro with 16 GB: 64 photos took about 6 minutes to 
 
 ### 1. Install the prerequisites
 
-- **Python 3.12 or newer.** Check with `python3 --version`. If it is older, or missing, install Python from [python.org](https://www.python.org/downloads/macos/) or with Homebrew (`brew install python`).
+- **Python 3.12 or newer.** Check with `python3 --version`. If it is older, or missing, install Python from [python.org](https://www.python.org/downloads/macos/) or with Homebrew (`brew install python`). After a python.org install, open its folder in Applications and run `Install Certificates.command`; without it, setup cannot download the Brush trainer (`CERTIFICATE_VERIFY_FAILED`).
 - **FFmpeg**, for video captures. With [Homebrew](https://brew.sh): `brew install ffmpeg`. Photo captures work without it.
 - **git**, to get the code. Run `git --version`; if git is missing, macOS offers to install it.
 
@@ -90,7 +90,7 @@ If the operator gave you gateway headers, run `export SPATIAL_GATEWAY_HEADERS='<
 
 ### 7. Start it automatically (launchd)
 
-A LaunchAgent starts the worker when you log in and restarts it if it stops. Find your user name with `whoami`. Save this as `~/Library/LaunchAgents/com.spatialcamera.worker.plist`, with your user name in place of `YOU` and your site in place of `https://your-site`:
+A LaunchAgent starts the worker when you log in and restarts it if it stops. Find your user name with `whoami`. Run `mkdir -p ~/Library/LaunchAgents`, since a new account may not have that folder, then save this as `~/Library/LaunchAgents/com.spatialcamera.worker.plist`, with your user name in place of `YOU` and your site in place of `https://your-site`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -158,7 +158,7 @@ This path has not been run end to end with this worker. The commands match what 
 ### 1. Install the prerequisites
 
 - **The NVIDIA driver.** `nvidia-smi` must list your GPU. The worker does not start without `nvidia-smi`.
-- **Nerfstudio**, from its [installation guide](https://docs.nerf.studio/quickstart/installation.html). That guide names the Python, CUDA and PyTorch versions it supports. They change between releases, so this guide does not repeat them and has not tested any particular one. The guide installs into a conda environment, called `nerfstudio` below.
+- **Nerfstudio**, from its [installation guide](https://docs.nerf.studio/quickstart/installation.html). That guide names the Python, CUDA and PyTorch versions it supports. They change between releases, so this guide does not repeat them and has not tested any particular one. The guide installs into a conda environment, called `nerfstudio` below. The worker needs Python 3.9 or newer and is tested on 3.12, so if the guide creates the environment with an older Python, give it a newer one (for example `python=3.10`; this pairing with Nerfstudio is untested here).
 - **COLMAP.** Nerfstudio's guide shows how to install it.
 - **FFmpeg.** On Ubuntu or Debian: `sudo apt install ffmpeg`.
 
