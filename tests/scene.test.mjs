@@ -154,7 +154,7 @@ test('a failure is described by where it came from, not by its message (round 3,
   const engine = scene.describeFailure(new scene.EngineError('Error creating context'), true);
   assert.deepEqual([engine.retry, /WebGL2/.test(engine.error)], [false, true]);
   // A decoder message that mentions WebGL is still a decode failure.
-  assert.match(scene.describeFailure(new Error('WebGL texture too large for this SPZ'), true).error, /Neither the compact SPZ nor the full PLY/);
+  assert.match(scene.describeFailure(new Error('WebGL texture too large for this SPZ'), true).error, /Neither the compressed copy \(SPZ\) nor the full-detail file \(PLY\)/);
   assert.match(scene.describeFailure(new Error('bad file'), false).error, /could not be decoded/);
 });
 

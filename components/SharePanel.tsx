@@ -90,8 +90,8 @@ export default function SharePanel({ captureId, name, hasSpz }: { captureId: str
       <p className="share-help">Anyone with a link can view this scene, read-only. Your photos are never shared. Revoke a link to turn it off. If you reprocess this capture, its links pause while it processes and then show the new result.</p>
       {/* S18a (spec §7.9): the viewer must download what it shows, so a viewer can save that copy. */}
       <p className="share-help">Viewing means downloading: anyone who opens a link can save the scene their browser loads.{hasSpz
-        ? " Links show the compact SPZ; the full-precision PLY is served only to links that allow the PLY download."
-        : " This scene has no compact SPZ, so a link without the PLY download shows nothing. Allow the PLY download to make it viewable."}</p>
+        ? " Links show a compressed copy of the scene (SPZ). The full-detail file (PLY) goes only to links that allow the PLY download."
+        : " This scene has no compressed copy (SPZ), so a link can show it only by sending the full-detail file (PLY). Allow the PLY download to make it viewable."}</p>
       {/* S21, spec §7.9 */}
       <p className="share-help share-public-name">The name “{name}” becomes public: anyone with a link sees it, and so do the previews chat and social apps show for the link. If it is private, rename the capture in My captures first.</p>
       <div className="share-create">
@@ -109,8 +109,9 @@ export default function SharePanel({ captureId, name, hasSpz }: { captureId: str
           <button type="button" className="share-copy" onClick={() => void copy(link, "Link")}><Copy size={14} aria-hidden="true" /> Copy</button>
         </div>
         <label className="field-label" htmlFor={`${ids}-embed`}>Embed code</label>
+        <p id={`${ids}-embed-help`} className="share-help">Paste this into your own web page to show the scene there.</p>
         <div className="share-copy-row">
-          <textarea id={`${ids}-embed`} readOnly rows={3} value={snippet} onFocus={e => e.currentTarget.select()} />
+          <textarea id={`${ids}-embed`} aria-describedby={`${ids}-embed-help`} readOnly rows={3} value={snippet} onFocus={e => e.currentTarget.select()} />
           <button type="button" className="share-copy" onClick={() => void copy(snippet, "Embed code")}><Copy size={14} aria-hidden="true" /> Copy</button>
         </div>
         <button type="button" className="text-button" onClick={() => setCreated(null)}>Done</button>

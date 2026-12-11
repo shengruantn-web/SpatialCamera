@@ -1,4 +1,7 @@
 import { test, expect, openStudio } from './fixtures';
+import { readFileSync } from 'node:fs';
+
+const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
 
 // S19: the legal pages must work for a visitor who is not signed in, so they may not call the API.
 test('privacy, terms and notices are reachable from every footer without the API', async ({ page }) => {
@@ -11,6 +14,7 @@ test('privacy, terms and notices are reachable from every footer without the API
   await page.goto('/privacy');
   await expect(page.getByRole('heading', { level: 1, name: 'Privacy' })).toBeVisible();
   await expect(page).toHaveTitle('Privacy · Spatial Camera');
+  await expect(page.locator('footer')).toContainText(`Spatial Camera v${version}`);
   await expect(page.locator('mark.owner-fact').first()).toContainText('[OWNER:');
   const legal = page.getByRole('navigation', { name: 'Legal' });
   await legal.getByRole('link', { name: 'Terms' }).click();
@@ -25,6 +29,7 @@ test('privacy, terms and notices are reachable from every footer without the API
   expect(api).toEqual([]);
 
   await openStudio(page);
+  await expect(page.locator('footer')).toContainText(`Spatial Camera v${version}`);
   await page.getByRole('navigation', { name: 'Legal' }).getByRole('link', { name: 'Privacy' }).click();
   await expect(page).toHaveURL(/\/privacy$/);
   await page.getByRole('link', { name: /^spatial camera.*home$/ }).click();

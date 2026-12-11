@@ -7,20 +7,20 @@ import { build } from 'esbuild';
 
 const require = createRequire(import.meta.url);
 let m, render;
-before(async () => {
+async function load(contents, plugins = []) {
   const result = await build({
-    stdin: {
-      contents: `export { default as NotFound, metadata as notFound } from "./app/not-found.tsx";
-        export { default as Terms } from "./app/terms/page.tsx";
-        export { default as SiteFooter } from "./components/SiteFooter.tsx";
-        export { SHARE_NAME_HEADER, sharedName, shareMetadata } from "./lib/share-page.ts";`,
-      resolveDir: process.cwd(), loader: 'tsx',
-    },
-    bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', packages: 'external',
+    stdin: { contents, resolveDir: process.cwd(), loader: 'tsx' },
+    bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', packages: 'external', plugins,
   });
   const cjs = { exports: {} };
   new Function('require', 'module', 'exports', result.outputFiles[0].text)(require, cjs, cjs.exports);
-  m = cjs.exports;
+  return cjs.exports;
+}
+before(async () => {
+  m = await load(`export { default as NotFound, metadata as notFound } from "./app/not-found.tsx";
+    export { default as Terms } from "./app/terms/page.tsx";
+    export { default as SiteFooter } from "./components/SiteFooter.tsx";
+    export { SHARE_NAME_HEADER, sharedName, shareMetadata } from "./lib/share-page.ts";`);
   const { createElement } = require('react');
   const { renderToStaticMarkup } = require('react-dom/server');
   render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -52,6 +52,13 @@ test('the 404 page has its title, a link home and the legal footer', () => {
   assert.match(html, /<a class="brand" href="\/">.*spatial .*camera.*LAB.*<span class="sr-only">home<\/span><\/a>/);
   assert.match(html, /<a href="\/">go to the Studio<\/a>/);
   assert.ok(html.slice(html.indexOf('<footer>')).includes('href="/privacy"'));
+});
+
+test('the footer shows the app version from package.json as it was at build time', async () => {
+  assert.ok(render(m.SiteFooter).includes(`Spatial Camera v${require('../package.json').version}<`));
+  const bumped = { name: 'bumped-version', setup(b) { b.onLoad({ filter: /[\\/]package\.json$/ }, () => ({ contents: '{"version":"9.9.9-test"}', loader: 'json' })); } };
+  const rebuilt = await load('export { default as SiteFooter } from "./components/SiteFooter.tsx";', [bumped]);
+  assert.ok(render(rebuilt.SiteFooter).includes('Spatial Camera v9.9.9-test<'), 'a new version in package.json reaches the footer with no other change');
 });
 
 test('only the share page footer links to how to report a capture, which the terms describe', () => {

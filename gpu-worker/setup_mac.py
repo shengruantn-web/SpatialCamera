@@ -94,8 +94,8 @@ def configure_token():
 def main():
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("This setup supports Apple Silicon Macs only.")
-    if sys.version_info < (3, 10):
-        sys.exit("Use Python 3.10 or newer.")
+    if sys.version_info < (3, 12):
+        sys.exit("Use Python 3.12 or newer.")
     LOCAL.mkdir(exist_ok=True)
     python = LOCAL / "venv/bin/python"
     if not python.exists():

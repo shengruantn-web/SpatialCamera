@@ -14,7 +14,7 @@ export const CRON_MAX_AGE_S = 600;
 export const ANONYMOUS_PAGES = [
   ["/privacy", "text/html", /<article class="legal"><h1>Privacy<\/h1>/],
   ["/terms", "text/html", /<article class="legal"><h1>Terms<\/h1>/],
-  ["/third-party-notices.txt", "text/plain", /^SpatialCamera: third-party notices$/m],
+  ["/third-party-notices.txt", "text/plain", /^Spatial Camera: third-party notices$/m],
   ["/favicon.svg", "image/svg+xml", /^<(svg|\?xml)/],
 ];
 const STATIC_ASSET = /["'](\/_next\/static\/[^"'?#\s]+\.(js|css))["'?#]/;

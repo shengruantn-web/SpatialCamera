@@ -9,7 +9,7 @@ import "./phones.css"; // S22 phones and sessions
 
 export const metadata: Metadata = {
   title: "Spatial Camera — Places worth keeping",
-  description: "Turn a collection of photos into an explorable 3D Gaussian splat.",
+  description: "Turn a set of photos into a 3D scene you can explore in your browser.",
   icons: {
     icon: "/favicon.svg",
     shortcut: "/favicon.svg",

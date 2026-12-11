@@ -23,7 +23,7 @@ them into JPEG on your device before upload. The converter is made of:
     Package: https://registry.npmjs.org/libheif-js/-/libheif-js-1.23.5.tgz
     Build:   https://github.com/catdad-experiments/libheif-emscripten/releases/tag/v1.23.5
 
-SpatialCamera uses these libraries unmodified. No other codecs (for example AV1/AVIF or JPEG 2000)
+Spatial Camera uses these libraries unmodified. No other codecs (for example AV1/AVIF or JPEG 2000)
 are included in this build.
 
 Where the files are
@@ -31,7 +31,7 @@ Where the files are
   The converter is sent as two separate files, downloaded only when you add a HEIC photo:
 
     /_next/static/workers/<id>-<hash>.js   the Emscripten JavaScript glue, with a licence banner
-                                           near the top, plus a small loader written for SpatialCamera
+                                           near the top, plus a small loader written for Spatial Camera
     /_next/static/libheif-<hash>.wasm      the compiled libheif + libde265 WebAssembly binary
 
   (<id> and <hash> can change between releases. The glue file is the one whose banner names
@@ -39,9 +39,9 @@ Where the files are
 
 Replacing the library
 
-  The LGPL lets you run SpatialCamera with a modified or newer version of these libraries:
+  The LGPL lets you run Spatial Camera with a modified or newer version of these libraries:
 
-    1. Get the SpatialCamera source code and install its dependencies (npm install).
+    1. Get the Spatial Camera source code and install its dependencies (npm install).
     2. Replace node_modules/libheif-js/libheif-wasm/libheif.js and libheif.wasm with your own
        Emscripten build of libheif (any build that exposes the same libheif-js API), or install
        another version with npm install libheif-js@<version>.
@@ -49,9 +49,9 @@ Replacing the library
        loader (lib/capture-prep/libheif-loader.ts) fetches the .wasm file and passes it to the
        glue code, so nothing else needs to change.
 
-  To use your own build with a deployed copy of SpatialCamera without rebuilding, serve your own
+  To use your own build with a deployed copy of Spatial Camera without rebuilding, serve your own
   libheif.wasm in place of /_next/static/libheif-<hash>.wasm (for example with a browser override or
   a local proxy). The loader fetches it by URL.
 
   For questions about these notices, or to ask for a copy of the corresponding source code,
-  contact the operator of this SpatialCamera site.
+  contact the operator of this Spatial Camera site.

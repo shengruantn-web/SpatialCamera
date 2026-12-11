@@ -62,7 +62,7 @@ export default function SharedScene({ token, name, embed }: { token: string; nam
         <h2 className="sr-only">3D scene</h2>
         <SplatViewer source={source} />
         <div className="share-meta">
-          <p>A read-only 3D scene shared from Spatial Camera. The photos it was made from are not shared.</p>
+          <p>A read-only 3D scene shared from Spatial Camera. The photos it was made from are not shared.{info?.download ? " The PLY download is the full-detail file, which other splat viewers and editors can open." : ""}</p>
           {info?.download && <a className="primary" href={`${base}/download`} download>
             <Download size={16} aria-hidden="true" /> Download PLY{info.download_bytes ? ` · ${formatBytes(info.download_bytes)}` : ""}
           </a>}

@@ -42,6 +42,28 @@ test('studio, viewer, guide, photo selection, and mobile layout', async ({ page,
   expect(errors).toEqual([]);
 });
 
+test('a queued capture says who runs the processor and what happens next', async ({ page }) => {
+  test.setTimeout(120_000);
+  const now = Date.now();
+  const queued = { id: 'q1', name: 'Kitchen corner', status: 'queued', created_at: now, updated_at: now, image_count: 40, uploaded_count: 40, error: null, result_bytes: null, queued_at: now, source_kind: 'photos' };
+  for (const processor of [false, true]) {
+    await page.route(url => url.pathname === '/api/captures' || url.pathname === '/api/health', route =>
+      route.fulfill({ json: new URL(route.request().url()).pathname === '/api/captures' ? { captures: [queued] } : { processor } }));
+    await openStudio(page);
+    const note = page.locator('.processor-note');
+    await expect(note).toContainText(processor ? 'Processor connected' : 'Processor not connected');
+    await expect(note).toContainText('a computer with a graphics card (GPU), run by this site’s operator');
+    await expect(page.getByRole('button', { name: 'Rotate scene' })).toBeEnabled({ timeout: 45000 });
+    await page.getByRole('button', { name: 'My captures' }).click();
+    await page.locator('.capture-row').first().click();
+    await expect(page.getByRole('heading', { name: 'Kitchen corner' })).toBeVisible();
+    await expect(page.locator('.stage-list .current')).toContainText(processor
+      ? 'The processor takes captures oldest first.'
+      : 'No processor is connected right now. Processing starts on its own when this site’s operator connects one.');
+    await page.unrouteAll();
+  }
+});
+
 test('the viewer can be orbited, zoomed and reset from the keyboard (R4.4)', async ({ page }) => {
   test.setTimeout(120_000);
   const errors: string[] = [];
