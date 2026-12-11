@@ -4,6 +4,9 @@
 //                          XMP (exif:GPSLatitude, photoshop:City/Country) and IPTC (City, Country)
 //   gps-big-endian.jpg     MM Exif with a GPS IFD
 //   no-location.jpg        II Exif, XMP and IPTC with no place in them
+//   rotated-exif6.jpg      MM Exif with only Orientation = 6; no GPS, XMP or IPTC
+// The other cases splice hand-built segments into these files: a GPS pointer below IFD0, XMP in a
+// default namespace, extended XMP, an MPF index, and a comment that holds bytes shaped like an APP1.
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -24,6 +27,7 @@ before(async () => {
 const fixture = name => new Uint8Array(readFileSync(`tests/fixtures/${name}`));
 const WITH_GPS = ['gps-little-endian.jpg', 'gps-big-endian.jpg'];
 const stripped = bytes => { const copy = bytes.slice(); return { out: copy, changed: m.removeLocation(copy) }; };
+const latin1 = s => Buffer.from(s, 'latin1');
 
 /** Tags of every IFD reachable from each APP1 Exif segment found anywhere in the file (thumbnails included). */
 function exifTags(bytes) {
@@ -41,7 +45,7 @@ function exifTags(bytes) {
       for (let k = 0; k < count; k++) {
         const tag = r16(ifd + 2 + 12 * k);
         tags.push(tag);
-        if (tag === 0x8769 || tag === 0x8825) queue.push(r32(ifd + 2 + 12 * k + 8));
+        if (tag === 0x8769 || tag === 0x8825 || tag === 0xa005) queue.push(r32(ifd + 2 + 12 * k + 8));
       }
       queue.push(r32(ifd + 2 + 12 * count));
     }
@@ -50,10 +54,95 @@ function exifTags(bytes) {
   return found;
 }
 
-/** Offset of the photo's own SOS marker, found by walking its segments. */
-function primaryScan(b) {
-  for (let i = 2; ; i += 2 + ((b[i + 2] << 8) | b[i + 3])) if (b[i + 1] === 0xda) return i;
+/** The header segments of the JPEG at the start of `b`, up to its SOS marker. */
+function segments(b) {
+  const found = [];
+  let i = 2;
+  for (; b[i + 1] !== 0xda; i += 2 + ((b[i + 2] << 8) | b[i + 3])) found.push({ marker: b[i + 1], payload: i + 4, end: i + 2 + ((b[i + 2] << 8) | b[i + 3]) });
+  return { found, scan: i };
 }
+const primaryScan = b => segments(b).scan;
+
+/** `jpeg` with `added` ([marker, payload] pairs) inserted after SOI and its segments with a marker in `drop` left out. */
+function withSegments(jpeg, added, drop = []) {
+  const parts = [jpeg.subarray(0, 2)];
+  for (const [marker, payload] of added) {
+    const head = Buffer.from([0xff, marker, 0, 0]);
+    head.writeUInt16BE(payload.length + 2, 2);
+    parts.push(head, payload);
+  }
+  const { found, scan } = segments(jpeg);
+  for (const s of found) if (!drop.includes(s.marker)) parts.push(jpeg.subarray(s.payload - 4, s.end));
+  parts.push(jpeg.subarray(scan));
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+/** A big-endian Exif TIFF: IFD0 (Orientation 6) → Exif IFD → [Interop IFD →] GPS IFD with GPSLatitude 48° 51′ 30″ N. */
+function gpsBelow(parent) {
+  const t = Buffer.alloc(200), exif = 38, interop = 56, gps = parent === 'interop' ? 86 : 56, latitude = gps + 30;
+  const ifd = (at, entries) => {
+    t.writeUInt16BE(entries.length, at);
+    entries.forEach(([tag, type, count, value], k) => {
+      const e = at + 2 + 12 * k;
+      t.writeUInt16BE(tag, e); t.writeUInt16BE(type, e + 2); t.writeUInt32BE(count, e + 4); t.writeUInt32BE(value, e + 8);
+    });
+  };
+  t.write('MM\0*', 0, 'latin1');
+  t.writeUInt32BE(8, 4);
+  ifd(8, [[0x0112, 3, 1, 6 << 16], [0x8769, 4, 1, exif]]);
+  ifd(exif, [parent === 'interop' ? [0xa005, 4, 1, interop] : [0x8825, 4, 1, gps]]);
+  if (parent === 'interop') ifd(interop, [[0x0001, 2, 4, 0x52393800], [0x8825, 4, 1, gps]]);
+  ifd(gps, [[0x0001, 2, 2, 0x4e000000], [0x0002, 5, 3, latitude]]);
+  [48, 1, 51, 1, 30, 1].forEach((v, k) => t.writeUInt32BE(v, latitude + 4 * k));
+  return Buffer.concat([latin1('Exif\0\0'), t.subarray(0, latitude + 24)]);
+}
+
+const XMP_PACKET = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+  '<rdf:Description rdf:about=""><GPSLatitude xmlns="http://ns.adobe.com/exif/1.0/">48,51.5022N</GPSLatitude>' +
+  '</rdf:Description></rdf:RDF></x:xmpmeta>';
+const xmp = packet => Buffer.concat([latin1('http://ns.adobe.com/xap/1.0/\0'), latin1(packet)]);
+const extendedXmp = (guid, offset, text) => {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(64, 0);
+  head.writeUInt32BE(offset, 4);
+  return Buffer.concat([latin1('http://ns.adobe.com/xmp/extension/\0'), latin1(guid.repeat(32)), head, latin1(text)]);
+};
+/** A Photoshop APP13 payload with one IPTC dataset, 2:05 ObjectName, which names no place. */
+const photoshop = () => {
+  const iptc = Buffer.concat([Buffer.from([0x1c, 2, 5, 0, 9]), latin1('Courtyard')]), size = Buffer.alloc(4);
+  size.writeUInt32BE(iptc.length);
+  return Buffer.concat([latin1('Photoshop 3.0\0'), latin1('8BIM'), Buffer.from([4, 4, 0, 0]), size, iptc, Buffer.alloc(iptc.length & 1)]);
+};
+
+/** `primary` with an MPF APP2 index naming `secondary`, appended after it, as the second image. */
+function withMpf(primary, secondary, offsetError = 0) {
+  const t = Buffer.alloc(82);
+  t.write('MM\0*', 0, 'latin1');
+  t.writeUInt32BE(8, 4);
+  t.writeUInt16BE(3, 8);
+  [[0xb000, 7, 4, 0x30313030], [0xb001, 4, 1, 2], [0xb002, 7, 32, 50]].forEach(([tag, type, count, value], k) => {
+    const e = 10 + 12 * k;
+    t.writeUInt16BE(tag, e); t.writeUInt16BE(type, e + 2); t.writeUInt32BE(count, e + 4); t.writeUInt32BE(value, e + 8);
+  });
+  const head = withSegments(primary, [[0xe2, Buffer.concat([latin1('MPF\0'), t])]]), mpfTiff = 2 + 4 + 4;
+  t.writeUInt32BE(0x20030000, 50); t.writeUInt32BE(head.length, 54);
+  t.writeUInt32BE(secondary.length, 70); t.writeUInt32BE(head.length - mpfTiff + offsetError, 74);
+  return new Uint8Array(Buffer.concat([withSegments(primary, [[0xe2, Buffer.concat([latin1('MPF\0'), t])]]), secondary]));
+}
+
+/** gps-big-endian.jpg with a comment whose text starts like an XMP APP1 that names a place and runs past the end of the file. */
+const commentWithFakeXmp = () => withSegments(fixture('gps-big-endian.jpg'),
+  [[0xfe, Buffer.concat([Buffer.from([0xff, 0xe1, 0xff, 0xff]), xmp('<exif:GPSLatitude>48,51.5022N</exif:GPSLatitude>')])]]);
+
+/** Every hand-built case, by file name, for ExifTool. */
+const crafted = () => ({
+  'gps-in-exif-ifd.jpg': withSegments(fixture('rotated-exif6.jpg'), [[0xe1, gpsBelow('exif')]], [0xe1]),
+  'gps-in-interop-ifd.jpg': withSegments(fixture('rotated-exif6.jpg'), [[0xe1, gpsBelow('interop')]], [0xe1]),
+  'xmp-default-namespace.jpg': withSegments(fixture('rotated-exif6.jpg'), [[0xe1, xmp(XMP_PACKET)]]),
+  'comment.jpg': commentWithFakeXmp(),
+  'mpf.jpg': withMpf(fixture('rotated-exif6.jpg'), fixture('gps-big-endian.jpg')),
+});
+
 const camera = bytes => ({ exif: m.readCameraExif(m.jpegExifTiff(bytes)), info: m.jpegInfo(bytes) });
 const outside = (changed, length) => {
   const keep = [];
@@ -62,6 +151,7 @@ const outside = (changed, length) => {
   keep.push([at, length]);
   return keep;
 };
+const sharp = await import('sharp').then(module => module.default, () => null);
 const hasExiftool = (() => { try { execFileSync('exiftool', ['-ver'], { stdio: 'pipe' }); return true; } catch { return false; } })();
 
 test('the fixtures carry location where expected (else the tests below prove nothing)', () => {
@@ -90,18 +180,59 @@ test('removeLocation drops the GPS IFD in both byte orders; orientation, make, m
   assert.equal(camera(stripped(fixture('gps-little-endian.jpg')).out).info.orientation, 6);
 });
 
-test('removeLocation blanks XMP and IPTC that name a place, and the Exif thumbnail loses its GPS too', () => {
-  const { out } = stripped(fixture('gps-little-endian.jpg'));
-  const text = Buffer.from(out).toString('latin1');
-  for (const needle of ['GPS', 'Paris', 'France', 'photoshop:City', 'http://ns.adobe.com/xap/1.0/', 'Photoshop 3.0']) assert.ok(!text.includes(needle), needle);
-  assert.equal(exifTags(out).length, 2, 'both Exif segments are still there');
+test('removeLocation drops a GPS pointer kept in the Exif IFD or the Interop IFD', () => {
+  for (const [name, before] of Object.entries(crafted()).filter(([name]) => name.startsWith('gps-in-'))) {
+    assert.ok(exifTags(before)[0].includes(0x0002), `${name}: GPSLatitude is reachable before`);
+    const { out, changed } = stripped(before);
+    assert.ok(!exifTags(out)[0].some(tag => tag === 0x8825 || tag === 0x0002), `${name}: no GPS pointer or GPS tags`);
+    assert.equal(camera(out).info.orientation, 6, `${name}: orientation`);
+    assert.ok(changed.every(r => r.offset + r.length <= primaryScan(before)), `${name}: image data untouched`);
+  }
 });
 
-test('removeLocation leaves a photo with no location byte for byte, including XMP and IPTC without a place', () => {
-  for (const name of ['no-location.jpg', 'rotated-exif6.jpg']) {
-    const before = fixture(name), { out, changed } = stripped(before);
-    assert.deepEqual(changed, [], name);
-    assert.deepEqual(out, before, name);
+test('removeLocation blanks every XMP, extended-XMP and Photoshop/IPTC segment whole, whether or not it names a place', () => {
+  const split = withSegments(fixture('rotated-exif6.jpg'), [
+    [0xe1, xmp('<x:xmpmeta xmlns:x="adobe:ns:meta/"/>')],
+    [0xe1, extendedXmp('A', 0, '<rdf:Description exif:G')],
+    [0xe1, extendedXmp('B', 0, 'x')],
+    [0xe1, extendedXmp('A', 23, 'PSLatitude="48,51.5022N"/>')],
+    [0xe1, xmp(XMP_PACKET)],
+    [0xed, photoshop()],
+  ]);
+  for (const [name, before] of [['split extended XMP', split], ['no-location.jpg', fixture('no-location.jpg')], ['gps-little-endian.jpg', fixture('gps-little-endian.jpg')]]) {
+    const { out } = stripped(before), { found } = segments(before), text = s => Buffer.from(before.subarray(s.payload, s.end)).toString('latin1');
+    const blanked = found.filter(s => (s.marker === 0xe1 && /^http:\/\/ns\.adobe\.com\/(xap\/1\.0|xmp\/extension)\/\0/.test(text(s))) || (s.marker === 0xed && text(s).startsWith('Photoshop 3.0\0')));
+    assert.ok(blanked.length > 0, name);
+    for (const s of blanked) assert.ok(out.subarray(s.payload, s.end).every(byte => byte === 0), `${name}: the segment at ${s.payload} is blanked`);
+    for (const s of found.filter(s => !blanked.includes(s) && !text(s).startsWith('Exif\0\0'))) {
+      assert.deepEqual(out.subarray(s.payload - 4, s.end), before.subarray(s.payload - 4, s.end), `${name}: the segment at ${s.payload} is kept`);
+    }
+    assert.deepEqual(out.subarray(0, 4), before.subarray(0, 4));
+    assert.deepEqual(out.subarray(primaryScan(before)), before.subarray(primaryScan(before)), `${name}: image data untouched`);
+    assert.deepEqual(camera(out), camera(before), `${name}: camera fields`);
+  }
+  assert.deepEqual(m.jpegExifTiff(stripped(fixture('no-location.jpg')).out), m.jpegExifTiff(fixture('no-location.jpg')), 'Exif without GPS is kept byte for byte');
+});
+
+test('removeLocation never reads inside a segment: an APP1 lookalike in a comment leaves the comment and the pixels alone', () => {
+  const before = commentWithFakeXmp(), { out, changed } = stripped(before);
+  const comment = segments(before).found.find(s => s.marker === 0xfe);
+  assert.deepEqual(out.subarray(comment.payload, comment.end), before.subarray(comment.payload, comment.end), 'the comment is unchanged');
+  assert.deepEqual(out.subarray(primaryScan(before)), before.subarray(primaryScan(before)), 'image data untouched');
+  assert.ok(changed.length > 0 && !exifTags(out)[0].includes(0x8825), 'the real GPS IFD still goes');
+});
+
+test('a decoder gets the same pixels from every cleaned case', { skip: !sharp && 'sharp is not installed' }, async () => {
+  const pixels = bytes => sharp(bytes, { failOn: 'warning' }).raw().toBuffer();
+  const cases = { ...Object.fromEntries(WITH_GPS.map(name => [name, fixture(name)])), ...crafted() };
+  for (const [name, bytes] of Object.entries(cases)) assert.deepEqual(await pixels(stripped(bytes).out), await pixels(bytes), name);
+});
+
+test('removeLocation leaves a photo with no GPS, XMP or IPTC byte for byte', () => {
+  for (const before of [fixture('rotated-exif6.jpg'), withSegments(fixture('rotated-exif6.jpg'), [[0xfe, latin1('GPSLatitude 48,51.5022N')]])]) {
+    const { out, changed } = stripped(before);
+    assert.deepEqual(changed, []);
+    assert.deepEqual(out, before);
   }
   assert.deepEqual(stripped(Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)).changed, [], 'not a JPEG');
 });
@@ -115,12 +246,14 @@ test('removeLocation is deterministic and idempotent', () => {
   }
 });
 
-test('removeLocation cleans a secondary image after the first one ends (multi-picture files)', () => {
-  const primary = fixture('no-location.jpg'), secondary = fixture('gps-big-endian.jpg');
-  const joined = new Uint8Array([...primary, ...secondary]), { out, changed } = stripped(joined);
-  assert.ok(changed.length > 0 && changed.every(r => r.offset >= primary.length));
-  assert.deepEqual(out.subarray(0, primary.length), primary);
-  assert.deepEqual(out.subarray(primary.length), stripped(secondary).out);
+test('removeLocation cleans the secondary images an MPF index declares, and only those', () => {
+  const primary = fixture('rotated-exif6.jpg'), secondary = fixture('gps-big-endian.jpg');
+  const joined = withMpf(primary, secondary), start = joined.length - secondary.length, { out, changed } = stripped(joined);
+  assert.ok(changed.length > 0 && changed.every(r => r.offset >= start));
+  assert.deepEqual(out.subarray(0, start), joined.subarray(0, start));
+  assert.deepEqual(out.subarray(start), stripped(secondary).out);
+  const misplaced = withMpf(primary, secondary, 1);
+  assert.deepEqual(stripped(misplaced).changed, [], 'an index entry that does not land on an SOI marker is skipped');
 });
 
 test('removeLocation survives truncation and bad pointers without throwing or touching image data', () => {
@@ -141,28 +274,42 @@ test('withoutLocation: same name, type, size and date; unchanged spans come from
   assert.notEqual(clean, file);
   assert.deepEqual([clean.name, clean.type, clean.size, clean.lastModified], [file.name, file.type, file.size, file.lastModified]);
   assert.deepEqual(new Uint8Array(await clean.arrayBuffer()), stripped(before).out);
-  const plain = new File([fixture('no-location.jpg')], 'plain.jpg', { type: 'image/jpeg' });
-  assert.equal(await m.withoutLocation(plain), plain, 'no location: the same File');
+  const plain = new File([fixture('rotated-exif6.jpg')], 'plain.jpg', { type: 'image/jpeg' });
+  assert.equal(await m.withoutLocation(plain), plain, 'no GPS, XMP or IPTC: the same File');
   const png = new File([before], 'x.png', { type: 'image/png' });
   assert.equal(await m.withoutLocation(png), png, 'only JPEGs are read');
 });
 
-test('ExifTool, an independent reader, finds no location after removal', { skip: !hasExiftool && 'exiftool is not installed' }, () => {
+test('ExifTool, an independent reader, finds no location after removal and no new format problem', { skip: !hasExiftool && 'exiftool is not installed' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'location-'));
+  const read = (path, ...args) => JSON.parse(execFileSync('exiftool', ['-j', '-a', '-G1', '-ee', ...args, path], { encoding: 'utf8' }))[0];
+  const located = tags => Object.keys(tags).filter(k => /GPS|City|Country|Location/i.test(k));
+  const embedded = (path, tag) => {
+    const bytes = execFileSync('exiftool', ['-b', `-${tag}`, path]);
+    if (!bytes.length) return null;
+    writeFileSync(join(dir, 'embedded.jpg'), bytes);
+    return read(join(dir, 'embedded.jpg'));
+  };
   try {
-    for (const name of WITH_GPS) {
+    const cases = { ...Object.fromEntries(WITH_GPS.map(name => [name, fixture(name)])), ...crafted() };
+    for (const [name, bytes] of Object.entries(cases)) {
       const path = join(dir, name);
-      writeFileSync(path, stripped(fixture(name)).out);
-      const [tags] = JSON.parse(execFileSync('exiftool', ['-j', '-a', '-G1', '-ee', path], { encoding: 'utf8' }));
-      const keys = Object.keys(tags);
-      assert.deepEqual(keys.filter(k => /GPS|City|Country|Location/i.test(k)), [], name);
-      for (const key of ['IFD0:Make', 'IFD0:Model', 'IFD0:Orientation', 'ExifIFD:FocalLength', 'ExifIFD:FocalLengthIn35mmFormat']) assert.ok(keys.includes(key), `${name}: ${key}`);
-      const thumbnail = execFileSync('exiftool', ['-b', '-ThumbnailImage', path]);
-      if (thumbnail.length) {
-        writeFileSync(join(dir, 'thumb.jpg'), thumbnail);
-        const [thumb] = JSON.parse(execFileSync('exiftool', ['-j', '-a', '-G1', join(dir, 'thumb.jpg')], { encoding: 'utf8' }));
-        assert.deepEqual(Object.keys(thumb).filter(k => /GPS/.test(k)), [], `${name}: thumbnail`);
+      writeFileSync(path, bytes);
+      const original = read(path), problems = tags => [tags['ExifTool:Error'], tags['ExifTool:Warning']];
+      const mpImage = embedded(path, 'MPImage2');
+      assert.ok(located(original).length > 0 || (mpImage && located(mpImage).length > 0), `${name}: ExifTool sees a location before removal`);
+      writeFileSync(path, stripped(bytes).out);
+      const tags = read(path);
+      assert.deepEqual(located(tags), [], name);
+      assert.deepEqual(problems(tags), problems(original), `${name}: same ExifTool errors and warnings as before`);
+      for (const tag of ['ThumbnailImage', 'MPImage2']) {
+        const inner = embedded(path, tag);
+        if (inner) assert.deepEqual(located(inner), [], `${name}: ${tag}`);
       }
+    }
+    for (const name of WITH_GPS) {
+      const keys = Object.keys(read(join(dir, name)));
+      for (const key of ['IFD0:Make', 'IFD0:Model', 'IFD0:Orientation', 'ExifIFD:FocalLength', 'ExifIFD:FocalLengthIn35mmFormat']) assert.ok(keys.includes(key), `${name}: ${key}`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

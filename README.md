@@ -35,10 +35,10 @@ Photos are prepared in the browser, in Web Workers, as soon as they are added. T
   - A photo that would exceed 20 MB is re-encoded at lower quality, then a smaller size.
   - Each file shows its status. A file that fails shows the reason and what to do; the other files continue.
   - Camera EXIF is carried into the converted JPEG: make, model, focal length (and its 35 mm equivalent) and capture time, with Orientation = 1 because the pixels are already upright. COLMAP uses the focal length as its starting guess. **Location (GPS) is never carried**, for privacy, and neither are other tags.
-- **Location** is removed from every JPEG when it is added, before any upload (S19, spec [§8.1](docs/specs/capture-pipeline.md)).
-  - The Exif GPS block is removed, in the main image, its thumbnail and any secondary images such as gain maps. Orientation, focal length, make, model and capture time stay.
-  - An XMP or Photoshop/IPTC block that names coordinates or a place is blanked whole.
-  - Bytes are overwritten in place, so the photo keeps its size and a resumed upload still matches it. A photo without location is uploaded unchanged.
+- **Location** is removed from every JPEG when it is added, before any upload (S19, spec [§8.4](docs/specs/capture-pipeline.md)).
+  - The Exif GPS block is removed, in the main image, its thumbnail and the secondary images its MPF index declares, such as gain maps. Orientation, focal length, make, model and capture time stay.
+  - XMP and IPTC metadata are removed entirely: every XMP, extended-XMP and Photoshop/IPTC block is blanked whole.
+  - Bytes are overwritten in place, so the photo keeps its size and a resumed upload still matches it. A photo with no GPS, XMP or IPTC is uploaded unchanged.
   - PNG photos and videos are uploaded as they are; their location metadata is not removed.
   - The code is in `lib/capture-prep/location.ts`.
 - **Checks** only warn; they never block an upload.

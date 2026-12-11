@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import type { Plugin, PluginOption } from "vite";
@@ -21,9 +22,34 @@ function packageDir(id: string, root: string) {
 }
 
 /**
+ * The packages a published file bundles inside itself (fflate inside Spark's dist build), as the
+ * `sources` of its sibling source map name them, resolved from `dir` the way Node resolves imports.
+ */
+async function bundledPackageDirs(file: string, dir: string) {
+  let sources: unknown;
+  try {
+    sources = JSON.parse(await readFile(`${file}.map`, "utf8")).sources;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(sources)) return [];
+  const names = new Set(sources.flatMap(source => {
+    const rest = typeof source === "string" ? source.split("node_modules/").slice(1).at(-1)?.split("/") : undefined;
+    return rest && rest.length > 1 ? [rest.slice(0, rest[0].startsWith("@") ? 2 : 1).join("/")] : [];
+  }));
+  return [...names].map(name => {
+    for (let from = dir; ; from = dirname(from)) {
+      const candidate = resolve(from, "node_modules", name);
+      if (existsSync(resolve(candidate, "package.json"))) return candidate;
+      if (dirname(from) === from) throw new Error(`${file}.map says ${name} is bundled into it, but ${name} is not installed, so its licence cannot be read.`);
+    }
+  });
+}
+
+/**
  * Records every npm package with code in the browser or server output (modules that survive tree-shaking,
- * and assets such as the libheif .wasm) in THIRD_PARTY_MANIFEST. `plugins` goes in `plugins`;
- * `workerPlugins` in `worker.plugins`, because web worker bundles do not run the main plugins.
+ * assets such as the libheif .wasm, and the packages their source maps say they bundle) in
+ * THIRD_PARTY_MANIFEST. `plugins` goes in `plugins`; `workerPlugins` in `worker.plugins`, because web worker bundles do not run the main plugins.
  */
 export function thirdPartyPackages(): { plugins: Plugin; workerPlugins: () => PluginOption[] } {
   const shipped = new Map<string, Shipped>();
@@ -40,7 +66,14 @@ export function thirdPartyPackages(): { plugins: Plugin; workerPlugins: () => Pl
       const ids = Object.values(bundle).flatMap(output => output.type === "chunk"
         ? Object.entries(output.modules).filter(([, module]) => module.renderedLength > 0).map(([id]) => id)
         : output.originalFileNames.map(name => resolve(root, name)));
-      for (const dir of new Set(ids.map(id => packageDir(id, root)).filter(dir => dir !== null))) {
+      const dirs = new Set<string>();
+      for (const id of ids) {
+        const dir = packageDir(id, root);
+        if (dir === null) continue;
+        dirs.add(dir);
+        for (const bundled of await bundledPackageDirs(id.replace(/^\0/, "").split("?")[0], dir)) dirs.add(bundled);
+      }
+      for (const dir of dirs) {
         const { name, version } = JSON.parse(await readFile(resolve(dir, "package.json"), "utf8"));
         const key = `${name}@${version}`;
         const entry = shipped.get(key) ?? { name, version, dir: relative(root, dir).split("\\").join("/"), in: new Set() };

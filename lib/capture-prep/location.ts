@@ -2,59 +2,70 @@
  * Removes location from a JPEG before upload (S19). Pure byte work: runs in the browser and in
  * node tests.
  *
- * The whole file is searched for metadata segments, so an Exif thumbnail and the secondary images
- * of a multi-picture file (gain maps, previews) are cleaned too:
- *  - APP1 "Exif": every IFD pointer to a GPS IFD (tag 0x8825) is removed and the GPS IFD and its
- *    values are zeroed. Orientation, make, model, focal length and capture time stay.
- *  - APP1 XMP and APP13 Photoshop/IPTC: a segment that names coordinates or a place is zeroed
- *    whole, marker and length kept.
+ * Each image is read segment by segment, from its SOI marker to its first SOS marker, and no
+ * payload is searched for markers. The images are the photo, its Exif thumbnail and the secondary
+ * images its MPF index declares (gain maps, previews). In each:
+ *  - APP1 "Exif": every pointer to a GPS IFD (tag 0x8825) in IFD0, IFD1, the Exif IFD or the
+ *    Interop IFD is removed, and the GPS IFD and its values are zeroed. Orientation, make, model,
+ *    focal length and capture time stay.
+ *  - APP1 XMP, APP1 extended XMP and APP13 Photoshop/IPTC are zeroed whole, marker and length kept.
  * Everything is overwritten in place, so the file keeps its size and every offset in it
- * (MakerNotes, multi-picture offsets) stays valid. The result depends only on the input bytes.
+ * (MakerNotes, MPF offsets) stays valid. The result depends only on the input bytes.
  */
 import { isTiff, TYPE_SIZE, type ByteRange } from "./exif";
 
 const GPS_IFD = 0x8825;
+const EXIF_IFD = 0x8769;
+const INTEROP_IFD = 0xa005;
+const THUMBNAIL_OFFSET = 0x0201;
+const THUMBNAIL_LENGTH = 0x0202;
+const MP_ENTRY = 0xb002;
 const MAX_GPS_ENTRIES = 64;
-const IPTC_LOCATION_DATASETS = new Set([26, 27, 90, 92, 95, 100, 101]);
-const XMP_LOCATION = /[\w-]+:(?:gps\w*|\w*latitude|\w*longitude|city|state|country\w*|location\w*|sublocation|provincestate|worldregion)\b/i;
 
 const bytesOf = (s: string) => Uint8Array.from(s, c => c.charCodeAt(0));
 const EXIF = bytesOf("Exif\0\0");
 const XMP = bytesOf("http://ns.adobe.com/xap/1.0/\0");
 const XMP_EXTENSION = bytesOf("http://ns.adobe.com/xmp/extension/\0");
 const PHOTOSHOP = bytesOf("Photoshop 3.0\0");
-const XMP_EXTENSION_HEADER = XMP_EXTENSION.length + 32 + 4 + 4;
+const MPF = bytesOf("MPF\0");
 
-const startsWith = (b: Uint8Array, at: number, prefix: Uint8Array) =>
-  at + prefix.length <= b.length && prefix.every((c, k) => b[at + k] === c);
-const latin1 = (b: Uint8Array) => new TextDecoder("latin1").decode(b);
-const u16 = (b: Uint8Array, i: number) => (b[i] << 8) | b[i + 1];
-const u32 = (b: Uint8Array, i: number) => ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
+type Segment = { marker: number; payload: number; end: number };
 
-type Segment = { kind: "exif" | "xmp" | "xmpExtension" | "photoshop"; payload: number; end: number };
+const startsWith = ({ payload, end }: Segment, b: Uint8Array, prefix: Uint8Array) =>
+  payload + prefix.length <= end && prefix.every((c, k) => b[payload + k] === c);
 
-function metadataSegments(b: Uint8Array): Segment[] {
+/** The header segments of the JPEG at `start` (an SOI marker), and where they stop: at SOS, EOI or bytes that are not a marker. */
+function segments(b: Uint8Array, start: number, end: number): { found: Segment[]; stop: number } {
   const found: Segment[] = [];
-  for (let i = b.indexOf(0xff); i !== -1 && i + 4 <= b.length; i = b.indexOf(0xff, i + 1)) {
+  let i = start + 2;
+  while (i + 4 <= end && b[i] === 0xff) {
     const marker = b[i + 1];
-    if (marker !== 0xe1 && marker !== 0xed) continue;
-    const payload = i + 4, end = Math.min(b.length, i + 2 + u16(b, i + 2));
-    if (end <= payload) continue;
-    const kind = marker === 0xed ? (startsWith(b, payload, PHOTOSHOP) ? "photoshop" : null)
-      : startsWith(b, payload, EXIF) ? "exif"
-        : startsWith(b, payload, XMP) ? "xmp"
-          : startsWith(b, payload, XMP_EXTENSION) ? "xmpExtension" : null;
-    if (kind) found.push({ kind, payload, end });
+    if (marker === 0xff) { i++; continue; }
+    if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xda)) break;
+    const length = (b[i + 2] << 8) | b[i + 3];
+    if (length < 2) break;
+    found.push({ marker, payload: i + 4, end: Math.min(end, i + 2 + length) });
+    i += 2 + length;
   }
-  return found;
+  return { found, stop: i };
 }
 
-function removeGps(b: Uint8Array, start: number, end: number): ByteRange[] {
+/** A TIFF in `b` from `start` to `end`, read in its own byte order. */
+function tiff(b: Uint8Array, start: number, end: number) {
   const t = b.subarray(start, end);
-  if (!isTiff(t, 0)) return [];
+  if (!isTiff(t, 0)) return null;
   const view = new DataView(t.buffer, t.byteOffset, t.byteLength), little = t[0] === 0x49;
-  const short = (i: number) => view.getUint16(i, little), long = (i: number) => view.getUint32(i, little);
-  const changed: ByteRange[] = [];
+  return { t, view, little, short: (i: number) => view.getUint16(i, little), long: (i: number) => view.getUint32(i, little) };
+}
+
+/**
+ * Removes every GPS IFD pointer reachable from IFD0 of the Exif TIFF at `start`, and zeroes the
+ * GPS IFDs. Returns the Exif thumbnail's bounds, if it has one inside the TIFF.
+ */
+function removeGps(b: Uint8Array, start: number, end: number, changed: ByteRange[]): { start: number; end: number } | null {
+  const r = tiff(b, start, end);
+  if (!r) return null;
+  const { t, view, little, short, long } = r;
   const zero = (from: number, to: number) => {
     t.fill(0, from, to);
     changed.push({ offset: start + from, length: to - from });
@@ -69,56 +80,70 @@ function removeGps(b: Uint8Array, start: number, end: number): ByteRange[] {
     }
     zero(at, at + size);
   };
-  const visited = new Set<number>();
-  for (let ifd = long(4); ifd >= 8 && ifd + 2 <= t.length && !visited.has(ifd);) {
+  const queue = [long(4)], visited = new Set<number>();
+  let thumbnail = 0, thumbnailLength = 0;
+  while (queue.length) {
+    const ifd = queue.shift()!;
+    if (ifd < 8 || ifd + 2 > t.length || visited.has(ifd)) continue;
     visited.add(ifd);
     let count = short(ifd);
     const entries = ifd + 2;
-    if (entries + 12 * count + 4 > t.length) break;
+    if (entries + 12 * count + 4 > t.length) continue;
     for (let k = 0; k < count;) {
-      const e = entries + 12 * k;
-      if (short(e) !== GPS_IFD) { k++; continue; }
-      zeroGpsIfd(long(e + 8));
-      const tableEnd = entries + 12 * count + 4;
-      t.copyWithin(e, e + 12, tableEnd);
-      t.fill(0, tableEnd - 12, tableEnd);
-      view.setUint16(ifd, --count, little);
-      changed.push({ offset: start + ifd, length: tableEnd - ifd });
+      const e = entries + 12 * k, tag = short(e);
+      if (tag === GPS_IFD) {
+        zeroGpsIfd(long(e + 8));
+        const tableEnd = entries + 12 * count + 4;
+        t.copyWithin(e, e + 12, tableEnd);
+        t.fill(0, tableEnd - 12, tableEnd);
+        view.setUint16(ifd, --count, little);
+        changed.push({ offset: start + ifd, length: tableEnd - ifd });
+        continue;
+      }
+      if (tag === EXIF_IFD || tag === INTEROP_IFD) queue.push(long(e + 8));
+      else if (tag === THUMBNAIL_OFFSET) thumbnail = long(e + 8);
+      else if (tag === THUMBNAIL_LENGTH) thumbnailLength = long(e + 8);
+      k++;
     }
-    ifd = long(entries + 12 * count);
+    queue.push(long(entries + 12 * count));
   }
-  return changed;
+  return thumbnail >= 8 && thumbnail < t.length ? { start: start + thumbnail, end: start + Math.min(t.length, thumbnail + thumbnailLength) } : null;
 }
 
-function iptcNamesPlace(r: Uint8Array): boolean {
-  for (let i = 0; i + 5 <= r.length;) {
-    if (r[i] !== 0x1c) return false;
-    const record = r[i + 1], dataset = r[i + 2];
-    let length = u16(r, i + 3), data = i + 5;
-    if (length & 0x8000) {
-      const n = length & 0x7fff;
-      if (n > 4 || data + n > r.length) return false;
-      length = 0;
-      for (let k = 0; k < n; k++) length = length * 256 + r[data + k];
-      data += n;
+/** Where the MPF index at `start` (its TIFF header) says the other images begin; offset 0 is the photo itself. */
+function mpfImages(b: Uint8Array, start: number, end: number): number[] {
+  const r = tiff(b, start, end);
+  if (!r) return [];
+  const { t, short, long } = r, ifd = long(4);
+  if (ifd < 8 || ifd + 2 > t.length) return [];
+  const images: number[] = [];
+  for (let k = 0, count = short(ifd); k < count && ifd + 14 + 12 * k <= t.length; k++) {
+    const e = ifd + 2 + 12 * k;
+    if (short(e) !== MP_ENTRY) continue;
+    for (let entry = long(e + 8), n = 0; n < long(e + 4) / 16 && entry + 16 * n + 12 <= t.length; n++) {
+      const offset = long(entry + 16 * n + 8);
+      if (offset) images.push(start + offset);
     }
-    if (record === 2 && IPTC_LOCATION_DATASETS.has(dataset)) return true;
-    i = data + length;
   }
-  return false;
+  return images;
 }
 
-function photoshopNamesPlace(p: Uint8Array): boolean {
-  if (XMP_LOCATION.test(latin1(p))) return true;
-  for (let i = PHOTOSHOP.length; i + 12 <= p.length;) {
-    if (p[i] !== 0x38 || p[i + 1] !== 0x42 || p[i + 2] !== 0x49 || p[i + 3] !== 0x4d) return false;
-    const id = u16(p, i + 4), sizeAt = i + 6 + ((p[i + 6] + 2) & ~1);
-    if (sizeAt + 4 > p.length) return false;
-    const size = u32(p, sizeAt), data = sizeAt + 4;
-    if (id === 0x0404 && iptcNamesPlace(p.subarray(data, Math.min(p.length, data + size)))) return true;
-    i = data + size + (size & 1);
+/** Cleans the JPEG from `start` (which must be an SOI marker) to `end`; `primary` reads its MPF index too. */
+function cleanImage(b: Uint8Array, start: number, end: number, changed: ByteRange[], primary: boolean) {
+  if (start + 4 > end || b[start] !== 0xff || b[start + 1] !== 0xd8) return;
+  const { found, stop } = segments(b, start, end), others: number[] = [];
+  for (const s of found) {
+    if (s.marker === 0xe1 && startsWith(s, b, EXIF)) {
+      const thumbnail = removeGps(b, s.payload + EXIF.length, s.end, changed);
+      if (thumbnail) cleanImage(b, thumbnail.start, thumbnail.end, changed, false);
+    } else if ((s.marker === 0xe1 && (startsWith(s, b, XMP) || startsWith(s, b, XMP_EXTENSION))) || (s.marker === 0xed && startsWith(s, b, PHOTOSHOP))) {
+      b.fill(0, s.payload, s.end);
+      changed.push({ offset: s.payload, length: s.end - s.payload });
+    } else if (primary && s.marker === 0xe2 && startsWith(s, b, MPF)) {
+      others.push(...mpfImages(b, s.payload + MPF.length, s.end));
+    }
   }
-  return false;
+  for (const other of new Set(others)) if (other >= stop) cleanImage(b, other, b.length, changed, false);
 }
 
 function merge(ranges: ByteRange[]): ByteRange[] {
@@ -133,26 +158,12 @@ function merge(ranges: ByteRange[]): ByteRange[] {
 
 /**
  * Overwrites the location metadata of a JPEG in place. Returns the byte ranges it changed, merged
- * and in file order; empty (and `bytes` untouched) when the file carries no location or is not a JPEG.
+ * and in file order; empty (and `bytes` untouched) when the file has no GPS, XMP or Photoshop/IPTC
+ * metadata or is not a JPEG.
  */
 export function removeLocation(bytes: Uint8Array): ByteRange[] {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return [];
-  const segments = metadataSegments(bytes), changed: ByteRange[] = [];
-  const blank = ({ payload, end }: Segment) => {
-    bytes.fill(0, payload, end);
-    changed.push({ offset: payload, length: end - payload });
-  };
-  const extensions = segments.filter(s => s.kind === "xmpExtension")
-    .sort((a, b) => u32(bytes, a.payload + XMP_EXTENSION_HEADER - 4) - u32(bytes, b.payload + XMP_EXTENSION_HEADER - 4));
-  const extensionText = extensions.map(s => latin1(bytes.subarray(s.payload + XMP_EXTENSION_HEADER, s.end))).join("");
-  const extensionNamesPlace = XMP_LOCATION.test(extensionText);
-  for (const segment of segments) {
-    const payload = bytes.subarray(segment.payload, segment.end);
-    if (segment.kind === "exif") changed.push(...removeGps(bytes, segment.payload + EXIF.length, segment.end));
-    else if (segment.kind === "xmp" ? XMP_LOCATION.test(latin1(payload))
-      : segment.kind === "xmpExtension" ? extensionNamesPlace
-        : photoshopNamesPlace(payload)) blank(segment);
-  }
+  const changed: ByteRange[] = [];
+  cleanImage(bytes, 0, bytes.length, changed, true);
   return merge(changed);
 }
 
