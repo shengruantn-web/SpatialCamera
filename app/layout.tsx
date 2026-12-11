@@ -4,6 +4,7 @@ import "./share.css"; // S8 share links
 import "./camera.css"; // S9 phone camera
 import "./video.css"; // S10 video captures
 import "./metrics.css"; // S15 capture stats
+import "./legal.css"; // S19 privacy and terms
 
 export const metadata: Metadata = {
   title: "Spatial Camera — Places worth keeping",

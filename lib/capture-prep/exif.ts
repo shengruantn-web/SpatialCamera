@@ -40,7 +40,7 @@ const TAG = {
   exifVersion: 0x9000, dateTimeOriginal: 0x9003, focalLength: 0x920a, subSecTimeOriginal: 0x9291, focalLength35mm: 0xa405,
 } as const;
 const TYPE = { byte: 1, ascii: 2, short: 3, long: 4, rational: 5, undefined: 7 } as const;
-const TYPE_SIZE: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 };
+export const TYPE_SIZE: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 };
 
 const u16 = (b: Uint8Array, i: number, little = false) => little ? b[i] | (b[i + 1] << 8) : (b[i] << 8) | b[i + 1];
 const u32 = (b: Uint8Array, i: number, little = false) =>
@@ -174,7 +174,7 @@ export function joinRanges(bytes: Uint8Array, ranges: readonly ByteRange[]): Uin
   return out;
 }
 
-const isTiff = (b: Uint8Array, i: number) => i + 8 <= b.length
+export const isTiff = (b: Uint8Array, i: number) => i + 8 <= b.length
   && ((b[i] === 0x49 && b[i + 1] === 0x49 && b[i + 2] === 0x2a && b[i + 3] === 0) // "II*\0" little-endian
     || (b[i] === 0x4d && b[i + 1] === 0x4d && b[i + 2] === 0 && b[i + 3] === 0x2a)); // "MM\0*" big-endian
 

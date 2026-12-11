@@ -1,0 +1,12 @@
+/* S19: the privacy and terms pages (components/LegalPage.tsx) and the footer's legal links (components/SiteFooter.tsx). */
+.legal{max-width:720px;padding:43px 0 10px}
+.legal h2{font-family:var(--serif);font-size:28px;font-weight:400;letter-spacing:-.4px;margin:34px 0 10px}
+.legal p,.legal li{font-size:15px;line-height:1.6}
+.legal p+p{margin-top:12px}
+.legal ul{padding-left:20px;margin:0 0 12px}
+.legal li+li{margin-top:6px}
+.legal a{text-decoration:underline}
+.legal a:hover{color:var(--orange)}
+.legal .notice{font-size:12px;margin:18px 0 6px}
+.owner-fact{background:#fbe3a0;color:inherit;padding:0 3px;border-radius:2px;font-weight:550}
+footer nav{display:flex;flex-wrap:wrap;align-items:center}
