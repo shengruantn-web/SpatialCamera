@@ -8,6 +8,7 @@
  * (or deleting or resubmitting the capture) takes effect on the next request.
  */
 import { boundedBody, legacyResultKey, publishedLodKey, publishedSpzKey, type ApiEnv } from "./api";
+import { SHARE_NAME_HEADER } from "../lib/share-page";
 
 /** A Workers Rate Limiting binding (`ratelimits` in the Wrangler config). */
 export interface RateLimiter {
@@ -228,18 +229,37 @@ function pagePolicy(kind: "page" | "embed", nonce: string) {
 }
 
 type PageKind = "page" | "embed" | null;
+const newNonce = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+/** S21: the error pages' look, from app/globals.css (paper, ink, muted, line, green, orange) with system fonts. */
+const ERROR_STYLE = "body{margin:0;background:#f8f7f4;color:#292c26;font:15px/1.6 system-ui,-apple-system,'Segoe UI',Arial,sans-serif}"
+  + "header{display:flex;align-items:center;height:70px;padding:0 5%;border-bottom:1px solid #e4e5dc}"
+  + ".brand{display:flex;align-items:center;gap:9px;color:inherit;text-decoration:none;font-size:19px;font-weight:650;letter-spacing:-.6px}"
+  + ".brand svg{color:#596c50}.light{font-weight:400}.beta{font-size:8px;letter-spacing:1px;font-weight:600;border:1px solid #d9dcd2;padding:3px 5px;border-radius:3px;align-self:flex-start;margin-top:4px}"
+  + "main{max-width:36rem;padding:56px 5%}h1{font:400 clamp(34px,6vw,48px)/1.15 Georgia,serif;letter-spacing:-.8px;margin:0 0 14px}p{margin:0;color:#666a5f}"
+  + "footer{padding:0 5% 32px;font-size:12px}footer a{color:#666a5f;margin-right:16px}a:hover{color:#bc4b29}a:focus-visible{outline:2px solid #bc4b29;outline-offset:3px}"
+  + ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}";
+/** The Scan mark of components/Brand.tsx (lucide), inline so the page loads nothing. */
+const BRAND_MARK = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>';
 /**
- * A minimal HTML error page for page routes. Only the embed's may be framed (so a revoked embed says so
- * inside the host page instead of showing a browser error); every other page refuses framing.
+ * An HTML error page for page routes, in the app's style (S21). Its one stylesheet is inline under this
+ * response's nonce; it runs no script. The page's brand links home and its footer to the legal pages; the
+ * embed's shows only the message, so a revoked embed says so inside the host page. Only the embed's may be
+ * framed; every other page refuses framing.
  */
 function htmlError(kind: "page" | "embed", status: number, title: string, text: string) {
-  const framing = kind === "embed" ? "frame-ancestors *" : "frame-ancestors 'none'";
+  const nonce = newNonce();
   const headers: Record<string, string> = {
     ...BASE_HEADERS, "Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; ${framing}`,
+    "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; ${kind === "embed" ? "frame-ancestors *" : "frame-ancestors 'none'"}`,
   };
   if (kind !== "embed") headers["X-Frame-Options"] = "DENY";
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title><body style="font-family:system-ui,sans-serif;padding:2rem;max-width:36rem"><h1>${title}</h1><p>${text}</p></body>`, { status, headers });
+  const message = `<main><h1>${title}</h1><p>${text}</p></main>`;
+  const body = kind === "embed" ? message
+    : `<header><a class="brand" href="/">${BRAND_MARK}<span>spatial <span class="light">camera</span></span><span class="beta">LAB</span><span class="sr-only">home</span></a></header>`
+      + `${message}<footer><nav aria-label="Legal"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></nav></footer>`;
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title} · Spatial Camera</title>`
+    + `<style nonce="${nonce}">${ERROR_STYLE}</style>${body}</html>`, { status, headers });
 }
 /** `false` for data routes (JSON); otherwise the page kind (`null`: an unknown path under /s/). */
 function notFound(page: PageKind | false) {
@@ -341,15 +361,16 @@ async function servePublic(request: Request, env: ShareEnv, renderPage: (request
     // One statement checks the link and counts the view. HEAD, prefetches and bots are checked, not counted.
     const counted = request.method === "GET" && !isUncountedLoad(request);
     const live = counted
-      ? await env.DB.prepare("UPDATE shares SET views=views+1 WHERE token_hash=? AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM captures WHERE id=shares.capture_id AND status='ready') RETURNING id").bind(hash).first()
-      : await env.DB.prepare(SHARED_SELECT).bind(hash).first();
+      ? await env.DB.prepare("UPDATE shares SET views=views+1 WHERE token_hash=? AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM captures WHERE id=shares.capture_id AND status='ready') RETURNING (SELECT name FROM captures WHERE id=shares.capture_id) AS name").bind(hash).first<{ name: string }>()
+      : await env.DB.prepare(SHARED_SELECT).bind(hash).first<SharedCapture>();
     if (!live) return notFound(route);
     // S18a: a fresh nonce per response, handed to the renderer in the request's CSP header (replacing any
-    // the client sent), and the same policy on the response, replacing any the renderer set.
-    const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
-    const policy = pagePolicy(route, nonce);
+    // the client sent), and the same policy on the response, replacing any the renderer set. S21: the
+    // capture's name goes to the renderer the same way, for the page title and link previews.
+    const policy = pagePolicy(route, newNonce());
     const forwarded = new Headers(request.headers);
     forwarded.set("Content-Security-Policy", policy);
+    forwarded.set(SHARE_NAME_HEADER, encodeURIComponent(live.name));
     const rendered = await renderPage(new Request(request, { headers: forwarded }));
     const response = new Response(rendered.body, rendered);
     for (const [name, value] of Object.entries({ ...BASE_HEADERS, "Content-Security-Policy": policy, "Cache-Control": "no-store" })) response.headers.set(name, value);

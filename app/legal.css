@@ -10,3 +10,8 @@
 .legal .notice{font-size:12px;margin:18px 0 6px}
 .owner-fact{background:#fbe3a0;color:inherit;padding:0 3px;border-radius:2px;font-weight:550}
 footer nav{display:flex;flex-wrap:wrap;align-items:center}
+/* S21: app/not-found.tsx and app/error.tsx */
+.page-message{max-width:720px;padding:43px 0 10px}
+.page-message p{font-size:15px;line-height:1.6;margin-top:14px;color:var(--muted)}
+.page-message a,.page-message button{color:var(--ink);text-decoration:underline;font-size:inherit;padding:0}
+.page-message a:hover,.page-message button:hover{color:var(--orange)}

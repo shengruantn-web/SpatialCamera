@@ -21,7 +21,7 @@ export default function TermsPage() {
     <h2>Share links</h2>
     <p>A share link lets anyone who has it view the scene without signing in. You decide whether it allows downloads, and you can revoke it at any time. A revoked link stops working, but copies already downloaded stay with whoever downloaded them.</p>
 
-    <h2>Reporting a shared scene</h2>
+    <h2 id="report">Reporting a shared scene</h2>
     <p>To report a shared scene that breaks these terms or your rights, write to <Owner>abuse contact</Owner> with its link. The operator can revoke any share link.</p>
 
     <h2>Fees</h2>

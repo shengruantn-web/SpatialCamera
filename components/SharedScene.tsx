@@ -5,15 +5,18 @@
  * every request (worker/share.ts): the scene, the optional PLY download and the small info document.
  */
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Download, LoaderCircle, Scan } from "lucide-react";
+import { AlertCircle, Download, LoaderCircle } from "lucide-react";
 import SplatViewer, { type SceneSource } from "./SplatViewer";
+import { BrandHomeLink } from "./Brand";
+import SiteFooter from "./SiteFooter";
 
 // S18a: `format` is null when the owner turned the download off and the scene has no SPZ. The full PLY
 // is then never served, so there is nothing to view.
 type Info = { name: string; format: "spz" | "ply" | null; scene_bytes: number | null; lod_bytes: number | null /* S12 */; download: boolean; download_bytes: number | null };
 const formatBytes = (n: number) => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 
-export default function SharedScene({ token, embed }: { token: string; embed: boolean }) {
+/** `name` is the capture's name, which the Worker passed to the server render (lib/share-page.ts). */
+export default function SharedScene({ token, name, embed }: { token: string; name: string; embed: boolean }) {
   const base = `/s/${encodeURIComponent(token)}`;
   const [info, setInfo] = useState<Info | null>(null);
   const [error, setError] = useState("");
@@ -49,14 +52,14 @@ export default function SharedScene({ token, embed }: { token: string; embed: bo
     : !source
       ? <div className="share-status" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" /> Opening the shared scene…</div>
       : null;
-  if (embed) return <main className="share-embed">{status ?? (source && <SplatViewer source={source} />)}</main>;
+  if (embed) return <main className="share-embed" aria-label={name}>{status ?? (source && <SplatViewer source={source} />)}</main>;
   return <div className="share-page">
-    <header className="header">
-      <span className="brand"><span className="brand-mark"><Scan size={22} aria-hidden="true" /></span><span>spatial<span className="brand-light">camera</span></span></span>
-    </header>
+    <header className="header"><BrandHomeLink /></header>
     <main className="share-main">
-      <h1 className="share-title">{info?.name ?? "Shared scene"}</h1>
+      <h1 className="share-title">{name}</h1>
       {status ?? (source && <>
+        {/* Keeps the heading order: the viewer's own title is an h3. */}
+        <h2 className="sr-only">3D scene</h2>
         <SplatViewer source={source} />
         <div className="share-meta">
           <p>A read-only 3D scene shared from Spatial Camera. The photos it was made from are not shared.</p>
@@ -65,6 +68,7 @@ export default function SharedScene({ token, embed }: { token: string; embed: bo
           </a>}
         </div>
       </>)}
+      <SiteFooter report />
     </main>
   </div>;
 }

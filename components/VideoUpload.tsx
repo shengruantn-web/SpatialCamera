@@ -88,7 +88,7 @@ export default function VideoUpload({ resume, disabled, onCreated, onSubmitted, 
     <p className="panel-description">One slow walk around your subject, filmed on your phone.<br />We’ll pick the sharpest frames.</p>
     {resume && <div className="notice">{resume.uploaded ? "The video is uploaded. Start the reconstruction when you are ready." : "Choose the same video again to finish uploading it."}</div>}
     {!resume?.uploaded && <>
-      <input ref={input} id={`${ids}-file`} type="file" accept={VIDEO_ACCEPT} className="sr-only" aria-label="Choose a capture video" disabled={busy || disabled} onChange={e => { choose(e.target.files); e.target.value = ""; }} />
+      <input ref={input} id={`${ids}-file`} type="file" accept={VIDEO_ACCEPT} className="sr-only" tabIndex={-1} aria-label="Choose a capture video" disabled={busy || disabled} onChange={e => { choose(e.target.files); e.target.value = ""; }} />
       <button type="button" disabled={busy || disabled} className={`dropzone ${file ? "compact" : ""}`} onClick={() => input.current?.click()}>
         <span className="photo-stack"><Film size={29} strokeWidth={1.3} /></span>
         <strong>{file ? file.name : "Choose a video"}</strong>

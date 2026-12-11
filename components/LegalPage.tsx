@@ -1,15 +1,11 @@
 import type { ReactNode } from "react";
-import { Scan } from "lucide-react";
+import { BrandHomeLink } from "./Brand";
 import SiteFooter from "./SiteFooter";
 
 // S19: the frame of /privacy and /terms. It calls no API, so a signed-out visitor can read it.
 export default function LegalPage({ title, children }: { title: string; children: ReactNode }) {
   return <>
-    <header className="header">
-      {/* A full page load, not <Link>: a signed-out visitor goes through the gateway's sign-in instead of an RSC fetch it refuses. */}
-      {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-      <a className="brand" href="/" aria-label="Spatial Camera home"><span className="brand-mark"><Scan size={22} aria-hidden="true" /></span><span>spatial<span className="brand-light">camera</span></span><span className="beta">LAB</span></a>
-    </header>
+    <header className="header"><BrandHomeLink /></header>
     <main>
       <article className="legal">
         <h1>{title}</h1>

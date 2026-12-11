@@ -92,6 +92,8 @@ export default function SharePanel({ captureId, name, hasSpz }: { captureId: str
       <p className="share-help">Viewing means downloading: anyone who opens a link can save the scene their browser loads.{hasSpz
         ? " Links show the compact SPZ; the full-precision PLY is served only to links that allow the PLY download."
         : " This scene has no compact SPZ, so a link without the PLY download shows nothing. Allow the PLY download to make it viewable."}</p>
+      {/* S21, spec §7.9 */}
+      <p className="share-help share-public-name">The name “{name}” becomes public: anyone with a link sees it, and so do the previews chat and social apps show for the link. If it is private, rename the capture in My captures first.</p>
       <div className="share-create">
         <label className="share-check"><input type="checkbox" checked={allowDownload} onChange={e => setAllowDownload(e.target.checked)} /> Allow PLY download</label>
         <button type="button" className="primary small" disabled={busy !== null} onClick={() => void create()}>

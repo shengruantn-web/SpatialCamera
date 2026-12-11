@@ -22,10 +22,12 @@ before(async () => {
     import { handleSharePublic, isSharePath, newShareToken } from "./worker/share.ts";
     import { refuseFraming } from "./worker/framing.ts";
     // S18a: it also sets a loose policy of its own (the handler must replace it) and echoes the CSP of the
-    // request it was handed, which is where vinext reads the script nonce from.
+    // request it was handed, which is where vinext reads the script nonce from. S21: it echoes the capture
+    // name header too.
     const renderPage = async request => new Response('<!doctype html><title>rendered</title>' + new URL(request.url).pathname,
       { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'SAMEORIGIN', 'Cache-Control': 'public, max-age=600',
-        'Content-Security-Policy': 'default-src *', 'X-Test-Request-CSP': request.headers.get('content-security-policy') ?? '' } });
+        'Content-Security-Policy': 'default-src *', 'X-Test-Request-CSP': request.headers.get('content-security-policy') ?? '',
+        'X-Test-Request-Name': request.headers.get('x-share-name') ?? '' } });
     // S15, test-only stand-in for the Workers Rate Limiting binding, chosen by "x-test-limiter": "allow" lets
     // every key through, "deny:<ip>" refuses that key, "throw" fails like an outage. Keys seen are recorded.
     const limiterKeys = [];
@@ -256,6 +258,51 @@ test('public page and embed: framing, caching and headers', async () => {
   assert.equal(info.headers.get('content-security-policy'), "default-src 'none'; frame-ancestors 'none'; sandbox");
   assert.equal(info.headers.get('cache-control'), 'no-store');
   assert.equal((await pub(`/s/${token}`, { method: 'POST' })).status, 405);
+});
+
+test('S21: the page and embed are handed the capture name from the database, never the client', async () => {
+  const id = await readyCapture();
+  const { token, share } = await createShare(id);
+  const nameSent = async (path, init) => decodeURIComponent((await pub(path, init)).headers.get('x-test-request-name'));
+  assert.equal(await nameSent(`/s/${token}`), 'Garden <wall>');
+  assert.equal(await nameSent(`/s/${token}/embed`, { headers: { 'x-share-name': 'Forged%20name' } }), 'Garden <wall>');
+  // Loads that are not counted read the name through the other query.
+  assert.equal(await nameSent(`/s/${token}`, { headers: { 'user-agent': 'Slackbot-LinkExpanding 1.0' } }), 'Garden <wall>');
+  assert.equal(await nameSent(`/s/${token}`, { method: 'HEAD' }), 'Garden <wall>');
+  assert.equal(await viewsOf(share.id), 2);
+  const renamed = 'Café № 5 / "north" 100% ☕';
+  await db.prepare('UPDATE captures SET name=? WHERE id=?').bind(renamed, id).run();
+  assert.equal(await nameSent(`/s/${token}`), renamed);
+  assert.equal(await nameSent(`/s/${token}`, { headers: { purpose: 'prefetch' } }), renamed);
+});
+
+test('S21: share error pages are branded, run no script and style only under their nonce', async () => {
+  const id = await readyCapture();
+  const { token, share } = await createShare(id);
+  await api(`captures/${id}/shares/${share.id}/revoke`, { method: 'POST' });
+  const unknown = Buffer.alloc(16, 9).toString('base64url');
+  const nonces = new Set();
+  for (const path of [`/s/${token}`, `/s/${token}/embed`, `/s/${unknown}`, '/s/not-a-token', '/s/x/y/z']) {
+    const response = await pub(path);
+    assert.equal(response.status, 404, path);
+    const policy = response.headers.get('content-security-policy');
+    const html = await response.text();
+    const nonce = policy.match(/style-src 'nonce-([^']+)'/)?.[1];
+    assert.ok(nonce, `${path}: ${policy}`);
+    nonces.add(nonce);
+    assert.match(policy, /^default-src 'none'; style-src 'nonce-[^']+'; base-uri 'none'; form-action 'none'; frame-ancestors /, path);
+    assert.doesNotMatch(policy, /unsafe-inline|script-src/, path);
+    assert.ok(html.includes(`<style nonce="${nonce}">`), path);
+    assert.doesNotMatch(html, /<script|\sstyle=|\son[a-z]+=/i, path);
+    assert.match(html, /^<!doctype html><html lang="en">/, path);
+    assert.match(html, /<title>This link is not available · Spatial Camera<\/title>/, path);
+    assert.match(html, /<main><h1>This link is not available<\/h1><p>It may have been revoked/, path);
+    const embed = path.endsWith('/embed');
+    assert.equal(html.includes('<a class="brand" href="/">'), !embed, `${path}: the page links home, the embed does not`);
+    assert.equal(html.includes('<a href="/privacy">Privacy</a><a href="/terms">Terms</a>'), !embed, `${path}: legal links`);
+    assert.equal(response.headers.get('x-frame-options'), embed ? null : 'DENY', path);
+  }
+  assert.equal(nonces.size, 5, 'a fresh nonce per response');
 });
 
 test('the scene is the SPZ (or the PLY only without one), revalidated by ETag; photos are unreachable', async () => {
