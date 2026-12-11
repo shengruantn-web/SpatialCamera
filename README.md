@@ -1,8 +1,41 @@
 # Spatial Camera
 
-A web-first photo-to-Gaussian-splat prototype. Capture photos are stored on the server; a separate GPU worker reconstructs the scene. The browser renders the returned splat using Spark and Three.js.
+Spatial Camera turns a set of photos, or one short video, into a 3D scene you can explore in a web browser. Walk around a place or an object taking photos, upload them, and come back later to move around in the result. Each scene stays private until you share it with a link or put it on your own web page.
+
+The 3D scene is a *splat*, short for Gaussian splat: a cloud of small, soft, coloured points that together look like the place you photographed.
+
+## How to use it
+
+1. Open the site. If it asks you to sign in, sign in. Your captures belong to your account.
+2. Read the **Capture guide** (top right) before your first capture.
+3. Add photos. Drop them on the page or choose **browse files**. On a phone, **Take photos** opens a guided camera and **Camera app** opens the phone's own camera. To start from a video, choose **Or upload one video instead**.
+4. Name the capture and choose **Create 3D splat**. Keep the page open until the upload finishes. After that you can close it.
+5. The capture now waits for the *processor*: a computer with a graphics card (GPU) that the site's operator runs. The processor works out where each photo was taken, then builds the scene. If no processor is connected, the capture stays in the queue and starts on its own when one connects. **My captures** shows where each capture is.
+6. When a capture says **Ready to explore**, open it. Drag to orbit, scroll or pinch to zoom, and right-drag or two-finger drag to pan. From the keyboard, Tab to the scene and use the arrow keys.
+7. **Download PLY** saves the full-detail file, which other splat viewers and editors can open. **Share** makes a read-only link, or embed code to paste into your own web page. Anyone with the link sees the capture's name.
+
+**Open a splat** shows a splat file you already have (PLY, SPZ, SPLAT or KSPLAT) without uploading it.
+
+## What a capture needs
+
+- **Photos.** 12 to 200 JPG, PNG or HEIC photos, each up to 20 MB and 1 GB in all. 30 to 80 sharp photos is a good start.
+- **Or one video.** An MP4 or MOV of up to 1 GB and 10 minutes. A slow, steady walk of 20 to 90 seconds around the subject works best. The processor picks up to 200 sharp frames from it.
+- **Movement.** Walk an arc around an object, or slowly through a small space. Photos taken while turning on the spot show no depth.
+- **Overlap.** Each photo should share 60–80% of its view with the one before.
+- **A still scene.** Use even light and keep zoom and exposure the same. People walking through, mirrors, glass and blank walls come out poorly.
+- **Time.** It depends on the number of photos and on the processor. On an idle M1 Pro Mac, 64 photos took about 6 minutes to align and 17 minutes to build. Ask the site's operator what to expect from theirs.
+
+Location (GPS) is removed from JPEG photos in your browser before they upload. PNG photos and videos upload as they are. A video is deleted once its scene is ready, unless you tick **Keep the original video**.
+
+## Run a site or a processor
+
+- **Operators** host the site. [docs/DEPLOY.md](docs/DEPLOY.md) covers hosting, secrets, the sign-in gateway, database migrations and the checks after a deploy.
+- **Processor owners** connect a GPU computer to a site. [docs/WORKER.md](docs/WORKER.md) sets up a Mac with Apple Silicon or a Linux computer with an NVIDIA GPU, step by step.
+- **Developers** start with [Local development](#local-development). The rest of this file describes how each part works.
 
 ## What works
+
+Photos are stored on the server, a separate GPU worker reconstructs the scene, and the browser renders the result with Spark and Three.js.
 
 - JPG/PNG validation, previews, duplicate selection filtering, and upload progress. Photos upload four at a time, and a failed photo is retried on network errors and 5xx before the upload stops.
 - HEIC/HEIF photos (the iPhone default) are converted to JPEG in the browser before upload. See "Capture preparation" below.
@@ -137,6 +170,8 @@ npm test
 API integration tests run in an isolated, temporary Miniflare environment. `npm test` also round-trips the worker's SPZ encoder through Spark's decoder; that test needs `python3` with numpy and is skipped without it. Browser tests run with `npm run test:browser` (Playwright; install its browser once with `npx playwright install chromium`, or set `PLAYWRIGHT_CHANNEL=chrome` to use an installed Chrome). They need `.dev.vars` with `LOCAL_DEV="true"` and start the development server themselves, reusing one you already run on port 3000; `PLAYWRIGHT_PORT=3116 npm run test:browser` starts a separate server on that port instead and fails if the port is taken. Before it starts the server, the suite runs `tests/browser/seed.mjs`, which puts a shared capture and its link into the local `.wrangler` state, so the share page specs need no GPU worker or token; run `node tests/browser/seed.mjs` once before a server you start yourself. `tests/browser/a11y.spec.ts` runs axe on the Studio, its guide and library, the share page, the embed, the error pages and the legal pages (the Studio and share page also at phone width), and fails on any serious or critical violation (spec §7.9). `tests/browser/share.spec.ts` checks the share page's title, preview tags, landmarks and heading order, and fails on any Content-Security-Policy violation except the `eval` that React's development build makes (spec §7.9). The tests never leave localhost: the sample scene is served from `tests/fixtures/sample-scene.spz`, the Google Fonts stylesheet is answered empty, and any other outside request fails the test. Their screenshots go to the ignored test-results directory. `UPDATE_SCREENSHOT=1 npm run test:browser` loads the real sample scene and fonts from the network and refreshes the canonical desktop preview, `public/screenshot.jpeg`. `REMOTE_SAMPLE=1 npx playwright test remote-sample` checks that the real sample scene from sparkjs.dev loads on the home page; the suite skips it otherwise, so CI never needs the network. CI runs the same suite in the `browser` job and uploads the Playwright report when it fails.
 
 ## GPU worker
+
+[docs/WORKER.md](docs/WORKER.md) sets up a processor step by step, including running it as a service. This section is the reference behind it.
 
 Use a Linux NVIDIA GPU host with a compatible CUDA/PyTorch environment, Nerfstudio, COLMAP, and FFmpeg. Follow [Nerfstudio installation](https://docs.nerf.studio/quickstart/installation.html). Splatfacto's documentation estimates roughly 6 GB GPU memory for its default model; actual requirements depend on the capture. This repository does not install or rent GPU infrastructure.
 
