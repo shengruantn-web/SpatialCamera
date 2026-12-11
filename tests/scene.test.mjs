@@ -1,5 +1,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { build } from 'esbuild';
 
 let scene;
@@ -69,6 +71,26 @@ test('a broken download ends the stream cleanly and is recorded, so it is never 
     await assert.rejects(scene.openScene('/s.spz', signal, () => {}, async () => respond([], { status })), error => error instanceof scene.DownloadError && error.message === `HTTP ${status}`);
   }
   await assert.rejects(scene.openScene('/s.spz', signal, () => {}, async () => { throw new TypeError('offline'); }), scene.DownloadError);
+});
+
+test('a cross-origin body the browser decoded loads whole, though it is shorter than its Content-Length (S17)', async () => {
+  // sparkjs.dev gzips the sample and sends the compressed size as Content-Length. A cross-origin page reads the
+  // decoded body and sees the length but not the Content-Encoding, which CORS hides. An SPZ is already gzip
+  // inside, so gzip again comes out larger: 4026852 bytes sent for 4025604 decoded.
+  const spz = randomBytes(64 * 1024);
+  const sent = gzipSync(spz).length;
+  assert.ok(sent > spz.length);
+  const crossOrigin = () => Object.defineProperty(
+    respond([spz.subarray(0, 40000), spz.subarray(40000)], { headers: { 'content-length': String(sent), 'content-type': 'application/octet-stream' } }),
+    'type', { value: 'cors' },
+  );
+  const progress = [];
+  const opened = await scene.openScene('https://sparkjs.dev/assets/splats/butterfly.spz', new AbortController().signal, (...p) => progress.push(p), crossOrigin);
+  assert.equal(await drain(opened.stream), spz.length);
+  assert.equal(opened.download.failure, null, 'the whole body arrived');
+  // The length counts other bytes than the stream yields, so progress shows real bytes with no total.
+  assert.equal(opened.streamLength, undefined);
+  assert.deepEqual(progress, [[40000, 0, false], [spz.length, 0, false], [spz.length, 0, true]]);
 });
 
 test('aborting (unmount, new scene) stops the download mid-body (H1)', async () => {
