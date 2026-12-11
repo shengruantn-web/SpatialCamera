@@ -74,7 +74,7 @@ test('the libheif-js LGPL entry keeps its versions, full licence and source offe
     '  * libde265 1.0.15',
     'Copyright (c) Kiril Vatev.',
     'Replacing the library',
-    'or to ask for a copy of the corresponding source code,\n  contact the operator of this SpatialCamera site.',
+    'or to ask for a copy of the corresponding source code,\n  contact the operator of this Spatial Camera site.',
     'GNU LESSER GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007',
     'GNU GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007',
   ]) assert.ok(text.includes(expected), `missing: ${expected}`);

@@ -74,10 +74,10 @@ export async function renderNotices(packages, root = ROOT) {
 
   const width = Math.max(...entries.map(e => e.name.length)) + 2;
   const out = [
-    "SpatialCamera: third-party notices",
-    "==================================",
+    "Spatial Camera: third-party notices",
+    "===================================",
     "",
-    "SpatialCamera is built with the open-source packages below. \"browser\" means the package's code is",
+    "Spatial Camera is built with the open-source packages below. \"browser\" means the package's code is",
     "sent to your browser; \"server\" means it runs in the site's Cloudflare Worker. The licence of each",
     "follows in full, after the notes on the HEIC/HEIF photo converter.",
     "",

@@ -5,7 +5,7 @@ import { Scan } from "lucide-react";
 export default function SiteFooter({ report = false }: { report?: boolean }) {
   return <footer>
     <span><Scan size={14} aria-hidden="true" /> CAPTURE SOMETHING REAL.</span>
-    <span>Photos in. A little world out.<span className="footer-dot">·</span>Spatial Camera Lab</span>
+    <span>Photos in. A little world out.<span className="footer-dot">·</span>Spatial Camera</span>
     <nav aria-label="Legal">
       {report && <><a href="/terms#report">Report this capture</a><span className="footer-dot">·</span></>}
       <a href="/privacy">Privacy</a><span className="footer-dot">·</span><a href="/terms">Terms</a><span className="footer-dot">·</span><a href="/third-party-notices.txt">Third-party notices</a>
