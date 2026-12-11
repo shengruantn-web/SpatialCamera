@@ -22,7 +22,7 @@ const formatDate = (ms: number) => new Date(ms).toLocaleDateString(undefined, { 
 /** Names a link in labels; the time tells apart links created the same day. */
 const formatCreated = (ms: number) => new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 
-export default function SharePanel({ captureId, name }: { captureId: string; name: string }) {
+export default function SharePanel({ captureId, name, hasSpz }: { captureId: string; name: string; hasSpz: boolean }) {
   const ids = useId();
   const base = `captures/${encodeURIComponent(captureId)}/shares`;
   const [open, setOpen] = useState(false);
@@ -88,6 +88,10 @@ export default function SharePanel({ captureId, name }: { captureId: string; nam
     <p className="sr-only" role="status" aria-live="polite">{announce}</p>
     {open && <div id={`${ids}-body`} className="share-body">
       <p className="share-help">Anyone with a link can view this scene, read-only. Your photos are never shared. Revoke a link to turn it off. If you reprocess this capture, its links pause while it processes and then show the new result.</p>
+      {/* S18a (spec §7.9): the viewer must download what it shows, so a viewer can save that copy. */}
+      <p className="share-help">Viewing means downloading: anyone who opens a link can save the scene their browser loads.{hasSpz
+        ? " Links show the compact SPZ; the full-precision PLY is served only to links that allow the PLY download."
+        : " This scene has no compact SPZ, so a link without the PLY download shows nothing. Allow the PLY download to make it viewable."}</p>
       <div className="share-create">
         <label className="share-check"><input type="checkbox" checked={allowDownload} onChange={e => setAllowDownload(e.target.checked)} /> Allow PLY download</label>
         <button type="button" className="primary small" disabled={busy !== null} onClick={() => void create()}>

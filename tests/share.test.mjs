@@ -21,8 +21,11 @@ before(async () => {
   const result = await build({ stdin: { contents: `import { handleApi, purgeDeletedCaptures } from "./worker/api.ts";
     import { handleSharePublic, isSharePath, newShareToken } from "./worker/share.ts";
     import { refuseFraming } from "./worker/framing.ts";
+    // S18a: it also sets a loose policy of its own (the handler must replace it) and echoes the CSP of the
+    // request it was handed, which is where vinext reads the script nonce from.
     const renderPage = async request => new Response('<!doctype html><title>rendered</title>' + new URL(request.url).pathname,
-      { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'SAMEORIGIN', 'Cache-Control': 'public, max-age=600' } });
+      { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'SAMEORIGIN', 'Cache-Control': 'public, max-age=600',
+        'Content-Security-Policy': 'default-src *', 'X-Test-Request-CSP': request.headers.get('content-security-policy') ?? '' } });
     // S15, test-only stand-in for the Workers Rate Limiting binding, chosen by "x-test-limiter": "allow" lets
     // every key through, "deny:<ip>" refuses that key, "throw" fails like an outage. Keys seen are recorded.
     const limiterKeys = [];
@@ -146,6 +149,30 @@ test('owner create, list, PATCH and revoke; the token is returned only once', as
   assert.equal((await api(`captures/${id}/shares`, { method: 'POST', body: {}, headers: { origin: 'https://evil.invalid' } })).status, 403);
 });
 
+// S18a (audit F5): settings bodies are read under a 4 KB cap as they stream, so a body sent without a
+// Content-Length (chunked) is refused once it passes the cap, without waiting for it to end.
+test('share settings bodies are capped while they stream', async () => {
+  const id = await readyCapture();
+  const { share } = await createShare(id);
+  const streamed = (path, method) => {
+    let controller;
+    const body = new ReadableStream({ start(c) { controller = c; } });
+    const response = mf.dispatchFetch(`http://localhost/api/${path}`, { method, headers: { 'oai-authenticated-user-email': owner, 'content-type': 'application/json' }, body, duplex: 'half' });
+    controller.enqueue(new TextEncoder().encode(`{"allow_download":true,"padding":"${'a'.repeat(5000)}`));
+    return { response, end: () => { try { controller.close(); } catch { /* cancelled by the reader */ } } };
+  };
+  for (const [path, method] of [[`captures/${id}/shares`, 'POST'], [`captures/${id}/shares/${share.id}`, 'PATCH']]) {
+    const held = streamed(path, method);
+    const response = await Promise.race([held.response, new Promise(resolve => setTimeout(() => resolve(null), 5000))]);
+    held.end();
+    assert.ok(response, `${method} answered before the body ended`);
+    assert.equal(response.status, 400, method);
+    assert.equal((await response.json()).error, 'Invalid share settings.');
+  }
+  const listed = await (await api(`captures/${id}/shares`)).json();
+  assert.deepEqual(listed.shares.map(s => [s.id, s.allow_download]), [[share.id, false]], 'nothing was created or changed');
+});
+
 test('only a ready capture can be shared, and active links are capped', async () => {
   const queued = await readyCapture({ status: 'queued' });
   assert.equal((await api(`captures/${queued}/shares`, { method: 'POST', body: {} })).status, 409);
@@ -183,22 +210,47 @@ test('another owner cannot list, create, change or revoke links', async () => {
   assert.equal((await mf.dispatchFetch(`http://localhost/api/captures/${id}/shares`)).status, 401);
 });
 
+/**
+ * S18a (audit F12): a share page is a real policy, not just framing. Scripts run only from this origin or with
+ * the response's nonce (plus WebAssembly compilation for the viewer), and the renderer is handed the same
+ * policy so vinext can put the nonce on the scripts it emits. The renderer's own policy never survives.
+ */
+function assertPagePolicy(response, framing) {
+  const policy = response.headers.get('content-security-policy');
+  const directives = Object.fromEntries(policy.split(';').map(d => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
+  assert.deepEqual(directives['default-src'], ["'self'"]);
+  assert.equal(directives['script-src'].length, 3, policy);
+  assert.deepEqual(directives['script-src'].filter(v => !v.startsWith("'nonce-")), ["'self'", "'wasm-unsafe-eval'"]);
+  assert.match(directives['script-src'].find(v => v.startsWith("'nonce-")), /^'nonce-[A-Za-z0-9+/]{22}=='$/);
+  assert.deepEqual(directives['object-src'], ["'none'"]);
+  assert.deepEqual(directives['base-uri'], ["'none'"]);
+  assert.deepEqual(directives['form-action'], ["'none'"]);
+  assert.ok(directives['worker-src'].includes('blob:'), 'the viewer starts its workers from blob: URLs');
+  assert.equal(policy.endsWith(framing), true, policy);
+  assert.doesNotMatch(policy, /'unsafe-eval'|default-src \*/);
+  assert.doesNotMatch(directives['script-src'].join(' '), /unsafe-inline/);
+  assert.equal(response.headers.get('x-test-request-csp'), policy, 'the renderer was handed the same policy');
+}
+
 test('public page and embed: framing, caching and headers', async () => {
   const id = await readyCapture();
   const { token } = await createShare(id);
   const page = await pub(`/s/${token}`);
   assert.equal(page.status, 200);
   assert.match(await page.text(), new RegExp(`rendered</title>/s/${token}$`));
-  assert.equal(page.headers.get('content-security-policy'), "frame-ancestors 'none'");
+  assertPagePolicy(page, "frame-ancestors 'none'");
   assert.equal(page.headers.get('x-frame-options'), 'DENY');
   assert.equal(page.headers.get('cache-control'), 'no-store');
   assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
   assert.equal(page.headers.get('x-robots-tag'), 'noindex, nofollow');
   const embed = await pub(`/s/${token}/embed`);
   assert.equal(embed.status, 200);
-  assert.equal(embed.headers.get('content-security-policy'), 'frame-ancestors *');
+  assertPagePolicy(embed, 'frame-ancestors *');
   assert.equal(embed.headers.get('x-frame-options'), null);
   assert.equal(embed.headers.get('cache-control'), 'no-store');
+  // A fresh nonce per response.
+  const nonce = response => response.headers.get('content-security-policy').match(/'nonce-([^']+)'/)[1];
+  assert.notEqual(nonce(page), nonce(await pub(`/s/${token}`)));
   // Data routes are never documents.
   const info = await pub(`/s/${token}/info`);
   assert.equal(info.headers.get('content-security-policy'), "default-src 'none'; frame-ancestors 'none'; sandbox");
@@ -291,15 +343,31 @@ test('the PLY download is served only with the owner opt-in', async () => {
   await api(`captures/${id}/shares/${share.id}`, { method: 'PATCH', body: { allow_download: false } });
   assert.equal((await pub(`/s/${token}/download`)).status, 404);
 
-  // Without an SPZ the PLY is the scene itself, but the download route still needs the opt-in.
+  // S18a (audit F7): without an SPZ the PLY would be the scene itself, so a link without the opt-in serves no
+  // scene at all. Viewing means the browser downloads the scene, so serving the PLY to view is serving it.
   const plyOnly = await readyCapture({ spz: false });
+  const lodKey = `${plyOnly}/attempts/a1/lod.${randomUUID()}.spz`;
+  await bucket.put(lodKey, Buffer.from('fake-coarse-lod-bytes'));
+  await db.prepare('UPDATE captures SET lod_key=?,lod_bytes=? WHERE id=?').bind(lodKey, 21, plyOnly).run();
   const link = await createShare(plyOnly);
+  assert.deepEqual(await (await pub(`/s/${link.token}/info`)).json(),
+    { name: 'Garden <wall>', format: null, scene_bytes: null, lod_bytes: null, download: false, download_bytes: null });
+  for (const path of [`/s/${link.token}/scene`, `/s/${link.token}/scene?lod=0`, `/s/${link.token}/download`]) {
+    const response = await pub(path);
+    assert.equal(response.status, 404, path);
+    assert.ok(!Buffer.from(await response.arrayBuffer()).equals(plyBytes), `${path} served the PLY`);
+  }
+  // With the opt-in, the PLY is both the scene and the download.
+  await api(`captures/${plyOnly}/shares/${link.share.id}`, { method: 'PATCH', body: { allow_download: true } });
   const scene = await pub(`/s/${link.token}/scene`);
   assert.equal(scene.status, 200);
   assert.equal(scene.headers.get('x-splat-format'), 'ply');
   assert.deepEqual(Buffer.from(await scene.arrayBuffer()), plyBytes);
-  assert.equal((await (await pub(`/s/${link.token}/info`)).json()).format, 'ply');
-  assert.equal((await pub(`/s/${link.token}/download`)).status, 404);
+  const opened = await (await pub(`/s/${link.token}/info`)).json();
+  assert.equal(opened.format, 'ply');
+  assert.equal(opened.scene_bytes, plyBytes.length);
+  assert.equal(opened.lod_bytes, 21);
+  assert.equal((await pub(`/s/${link.token}/download`)).status, 200);
 });
 
 // S13 (spec §7.14): the capture's alignment checkpoint is the worker's, never a share's.
@@ -514,5 +582,5 @@ test('owner (app router) HTML refuses framing without clobbering an existing pol
   assert.equal(h.get('x-frame-options'), null);
   // The embed stays frameable by any site (it never reaches the app-router wrapper).
   const { token } = await createShare(await readyCapture());
-  assert.equal((await pub(`/s/${token}/embed`)).headers.get('content-security-policy'), 'frame-ancestors *');
+  assert.match((await pub(`/s/${token}/embed`)).headers.get('content-security-policy'), /; frame-ancestors \*$/);
 });

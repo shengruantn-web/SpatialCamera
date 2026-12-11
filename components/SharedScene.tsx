@@ -8,7 +8,9 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Download, LoaderCircle, Scan } from "lucide-react";
 import SplatViewer, { type SceneSource } from "./SplatViewer";
 
-type Info = { name: string; format: "spz" | "ply"; scene_bytes: number | null; lod_bytes: number | null /* S12 */; download: boolean; download_bytes: number | null };
+// S18a: `format` is null when the owner turned the download off and the scene has no SPZ. The full PLY
+// is then never served, so there is nothing to view.
+type Info = { name: string; format: "spz" | "ply" | null; scene_bytes: number | null; lod_bytes: number | null /* S12 */; download: boolean; download_bytes: number | null };
 const formatBytes = (n: number) => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 
 export default function SharedScene({ token, embed }: { token: string; embed: boolean }) {
@@ -32,16 +34,18 @@ export default function SharedScene({ token, embed }: { token: string; embed: bo
     return () => controller.abort();
   }, [base]);
   // Stable while the info is unchanged, so the viewer loads the scene once.
-  const source = useMemo<SceneSource | null>(() => info && {
+  const source = useMemo<SceneSource | null>(() => info?.format ? {
     url: `${base}/scene`, name: info.name, caption: "Shared scene · view only",
     // The full PLY is the decode fallback only when the owner allowed downloading it.
     fallbackUrl: info.format === "spz" && info.download ? `${base}/download` : undefined,
     // S12: the coarse LOD first, when the scene has one.
     lodUrl: info.lod_bytes != null ? `${base}/scene?lod=0` : undefined,
-  }, [base, info]);
+  } : null, [base, info]);
+  const unavailable = info && !info.format
+    ? "This scene is not viewable right now. The owner has not allowed the full scene to be shared." : "";
 
-  const status = error
-    ? <div className="notice error share-status" role="alert"><AlertCircle size={16} aria-hidden="true" />{error}</div>
+  const status = error || unavailable
+    ? <div className="notice error share-status" role="alert"><AlertCircle size={16} aria-hidden="true" />{error || unavailable}</div>
     : !source
       ? <div className="share-status" role="status"><LoaderCircle className="spin" size={18} aria-hidden="true" /> Opening the shared scene…</div>
       : null;

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { gzipSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
 import { applyMigrations, migrate, readMigrations } from '../db/migrate.mjs';
+import { plyHeader, splatPly } from './fixtures/splat-ply.mjs';
 
 let mf;
 const token = 'isolated-test-worker-token-not-for-production';
@@ -77,8 +79,7 @@ test('authentication, validation, resumable uploads, worker lease, export and ow
   assert.equal((await worker(`${job.id}/images/${job.images[0].id}`, 'GET', null, job.lease)).status, 200);
   for (const status of ['training', 'exporting']) assert.equal((await worker(`${job.id}/status`, 'PATCH', { status }, job.lease)).status, 200);
   assert.equal((await worker(`${job.id}/result`, 'PUT', Buffer.from('not a splat'), job.lease)).status, 400);
-  const properties = ['x','y','z','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3','f_dc_0','f_dc_1','f_dc_2'];
-  const ply = Buffer.from(`ply\nformat ascii 1.0\nelement vertex 1\n${properties.map(p => `property float ${p}\n`).join('')}end_header\n0 0 0 1 -2 -2 -2 1 0 0 0 0 0 0\n`);
+  const ply = splatPly();
   assert.equal((await worker(`${job.id}/result`, 'PUT', ply, job.lease)).status, 200);
   const complete = await (await request(`captures/${job.id}`)).json();
   assert.equal(complete.capture.status, 'ready');
@@ -101,8 +102,7 @@ test('stalled jobs become retryable failures without inventing results', async (
 });
 
 // ---- S2: API integrity + hot path -------------------------------------------------------------
-const properties = ['x','y','z','opacity','scale_0','scale_1','scale_2','rot_0','rot_1','rot_2','rot_3','f_dc_0','f_dc_1','f_dc_2'];
-const splat = (x = 0) => Buffer.from(`ply\nformat ascii 1.0\nelement vertex 1\n${properties.map(p => `property float ${p}\n`).join('')}end_header\n${x} 0 0 1 -2 -2 -2 1 0 0 0 0 0 0\n`);
+const splat = splatPly;
 const settle = () => new Promise(resolve => setTimeout(resolve, 400));
 async function uploadedCapture() {
   const capture = await (await request('captures', 'POST', manifest())).json();
@@ -264,9 +264,9 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     assert.equal(detail.capture.uploaded_count, 1, 'past uploading, uploaded_count reads as image_count');
     // A ready row with no result_key resolves to the legacy key.
     assert.deepEqual(Buffer.from(await (await get('captures/legacy/result.ply')).arrayBuffer()), splat(7));
-    // The viewer's scene URL serves that PLY too; with no ready_at there is no immutable version to cache.
+    // The viewer's scene URL serves that PLY too (S18a: revalidated on every use, like every owner scene).
     const scene = await get('captures/legacy/scene?v=null');
-    assert.deepEqual([scene.headers.get('x-splat-format'), scene.headers.get('cache-control')], ['ply', 'private, no-store']);
+    assert.deepEqual([scene.headers.get('x-splat-format'), scene.headers.get('cache-control')], ['ply', 'private, no-cache']);
     assert.deepEqual(Buffer.from(await scene.arrayBuffer()), splat(7));
     assert.deepEqual(Buffer.from(await (await get('captures/legacy/images/img')).arrayBuffer()), png);
     // A legacy uploading capture with a stale 0 counter still submits: submit counts uploaded images itself.
@@ -538,17 +538,27 @@ test('an attempt publishes its SPZ with its PLY; the viewer gets the SPZ, the ar
   assert.equal(scene.status, 200);
   assert.equal(scene.headers.get('content-type'), 'application/x-spz');
   assert.equal(scene.headers.get('x-splat-format'), 'spz');
-  assert.equal(scene.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  // S18a (F8): never `immutable`. The browser may keep the bytes but must revalidate, so the owner check
+  // runs before every reuse; an unchanged scene answers 304 with no body.
+  assert.equal(scene.headers.get('cache-control'), 'private, no-cache');
+  const etag = scene.headers.get('etag');
+  assert.match(etag ?? '', /^"[^"]+"$/);
   assert.equal(scene.headers.get('content-length'), String(spz.length));
   assert.equal(scene.headers.get('content-encoding'), null, 'SPZ bytes are gzip data, never a transfer encoding');
   assert.equal(scene.headers.get('x-content-type-options'), 'nosniff');
   assert.deepEqual(Buffer.from(await scene.arrayBuffer()), spz);
-  // Only the exact published version is cacheable.
   for (const query of ['', '?v=1', `?v=${ready.ready_at + 1}`]) {
     const other = await request(`captures/${capture.id}/scene${query}`);
-    assert.equal(other.headers.get('cache-control'), 'private, no-store', query);
+    assert.deepEqual([other.headers.get('cache-control'), other.headers.get('etag')], ['private, no-cache', etag], query);
     await other.arrayBuffer();
   }
+  const revalidated = await request(`captures/${capture.id}/scene?v=${ready.ready_at}`, 'GET', null, { 'if-none-match': etag });
+  assert.deepEqual([revalidated.status, revalidated.headers.get('cache-control'), revalidated.headers.get('etag')], [304, 'private, no-cache', etag]);
+  assert.equal((await revalidated.arrayBuffer()).byteLength, 0);
+  const changed = await request(`captures/${capture.id}/scene?v=${ready.ready_at}`, 'GET', null, { 'if-none-match': '"stale"' });
+  assert.deepEqual(Buffer.from(await changed.arrayBuffer()), spz, 'a different ETag gets the bytes');
+  // The revalidation runs the owner check: another account, holding the same ETag, gets a 404.
+  assert.equal((await request(`captures/${capture.id}/scene?v=${ready.ready_at}`, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid', 'if-none-match': etag })).status, 404);
   // The full-precision PLY stays available as the archive download.
   const archive = await request(`captures/${capture.id}/result.ply?download`);
   assert.equal(archive.headers.get('content-disposition'), 'attachment; filename="spatial-capture.ply"');
@@ -575,7 +585,7 @@ test('a PLY-only worker still publishes, and the viewer then gets the PLY', asyn
   const scene = await request(`captures/${capture.id}/scene?v=${ready.ready_at}`);
   assert.equal(scene.headers.get('content-type'), 'application/octet-stream');
   assert.equal(scene.headers.get('x-splat-format'), 'ply');
-  assert.equal(scene.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(scene.headers.get('cache-control'), 'private, no-cache');
   assert.deepEqual(Buffer.from(await scene.arrayBuffer()), ply);
 });
 
@@ -743,8 +753,8 @@ test('an SPZ PUT still in flight when its attempt publishes can never change the
     assert.equal((await upload.response).status, 200, 'same attempt, already published: acknowledged, nothing changes');
     assert.deepEqual((await (await request(`captures/${capture.id}`)).json()).capture, ready);
     const scene = await request(`captures/${capture.id}/scene?v=${ready.ready_at}`);
-    assert.equal(scene.headers.get('cache-control'), 'private, max-age=31536000, immutable');
-    assert.deepEqual(Buffer.from(await scene.arrayBuffer()), published, 'the immutable URL still serves the published bytes');
+    assert.equal(scene.headers.get('cache-control'), 'private, no-cache');
+    assert.deepEqual(Buffer.from(await scene.arrayBuffer()), published, 'the versioned URL still serves the published bytes');
     assert.deepEqual((await listKeys(`${capture.id}/attempts/`)).sort(), before.sort(), "the late PUT's object is deleted");
     const row = await db.prepare('SELECT spz_key,result_key FROM captures WHERE id=?').bind(capture.id).first();
     assert.deepEqual([row.result_key, row.spz_key].sort(), before.sort());
@@ -1071,11 +1081,11 @@ test('a coarse LOD is recorded while exporting, published with the PLY and serve
   assert.equal(coarse.status, 200);
   assert.equal(coarse.headers.get('content-type'), 'application/x-spz');
   assert.equal(coarse.headers.get('x-splat-format'), 'spz');
-  assert.equal(coarse.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.equal(coarse.headers.get('cache-control'), 'private, no-cache'); // S18a: revalidated, like the scene
   assert.equal(coarse.headers.get('content-length'), String(lod.length));
   assert.deepEqual(Buffer.from(await coarse.arrayBuffer()), lod);
   const unversioned = await request(`captures/${capture.id}/scene?lod=0`);
-  assert.equal(unversioned.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual([unversioned.headers.get('cache-control'), unversioned.headers.get('etag')], ['private, no-cache', coarse.headers.get('etag')]);
   assert.deepEqual(Buffer.from(await unversioned.arrayBuffer()), lod);
   assert.equal((await request(`captures/${capture.id}/scene?lod=1`)).status, 400);
   assert.deepEqual(Buffer.from(await (await request(`captures/${capture.id}/scene?v=${ready.ready_at}`)).arrayBuffer()), spz, 'the full scene is unchanged');
@@ -1253,4 +1263,196 @@ test('a checkpoint whose lease expires mid-upload is not recorded; the capture k
   const failed = await view(capture.id);
   assert.equal(failed.status, 'failed');
   assert.match(failed.error, /stopped responding/);
+});
+
+// ---- S18a: API hardening (audit F2–F6) --------------------------------------------------------
+const as = who => ({ 'oai-authenticated-user-email': who });
+/** A capture whose photos are given as [name, bytes, mime]; 1×1 PNGs fill it up to the 12-photo minimum. */
+async function captureOf(who, photos = []) {
+  const all = [...photos, ...Array.from({ length: Math.max(0, 12 - photos.length) }, (_, i) => [`fill-${i}.png`, png, 'image/png'])];
+  const created = await request('captures', 'POST', { name: 'S18a fixture', images: all.map(([name, bytes, mime]) => ({ name, bytes: bytes.length, mime })) }, as(who));
+  assert.equal(created.status, 201);
+  const capture = await created.json();
+  return { capture, photos: all.map(([name, bytes, mime], i) => ({ name, bytes, mime, image: capture.images[i] })) };
+}
+const putPhoto = (who, id, image, bytes) => request(`captures/${id}/images/${image.id}`, 'PUT', bytes, as(who));
+/** A JPEG with a baseline frame header of the given size and a scan with data after it: structure only, nothing decodable. */
+function jpegOf(width, height) {
+  const sof = [0xff, 0xc0, 0x00, 0x11, 8, height >> 8, height & 255, width >> 8, width & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+  const sos = [0xff, 0xda, 0x00, 0x0c, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3f, 0x00];
+  return Buffer.from([0xff, 0xd8, ...sof, ...sos, 0x12, 0x34, 0xff, 0xd9]);
+}
+/** A PNG with the given IHDR size and (optionally) one IDAT chunk. CRCs are not checked, so they are zero. */
+function pngOf(width, height, { idat = true } = {}) {
+  const chunk = (type, data) => { const out = Buffer.alloc(12 + data.length); out.writeUInt32BE(data.length, 0); out.write(type, 4, 'latin1'); data.copy(out, 8); return out; };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6;
+  return Buffer.concat([png.subarray(0, 8), chunk('IHDR', ihdr), ...(idat ? [chunk('IDAT', Buffer.from([0x78, 0x9c, 0x03, 0x00]))] : []), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('S18a (F3): a photo must be a whole JPEG or PNG within the 50 MP decode cap', async () => {
+  const who = 'photo-checks@example.invalid';
+  const camera = readFileSync('tests/fixtures/rotated-exif6.jpg');
+  const refused = [
+    ['four-bytes.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0]), 'image/jpeg', /not a readable JPEG photo/],
+    ['no-scan.jpg', camera.subarray(0, camera.indexOf(Buffer.from([0xff, 0xda]))), 'image/jpeg', /not a readable JPEG photo/],
+    ['no-frame.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 1, 1, 0x00, 0x00, 0x3f, 0x00, 0x12, 0xff, 0xd9]), 'image/jpeg', /not a readable JPEG photo/],
+    ['huge.jpg', jpegOf(8000, 8000), 'image/jpeg', /8000 × 8000 pixels \(64 MP\), over the 50 MP limit/],
+    ['huge.png', pngOf(10000, 10000), 'image/png', /10000 × 10000 pixels \(100 MP\), over the 50 MP limit/],
+    ['no-data.png', pngOf(16, 16, { idat: false }), 'image/png', /not a readable PNG photo/],
+    ['jpeg-named-png.png', camera, 'image/png', /not a readable PNG photo/],
+  ];
+  const accepted = [['camera.jpg', camera, 'image/jpeg'], ['at-the-limit.jpg', jpegOf(10000, 5000), 'image/jpeg'], ['small.png', pngOf(640, 480), 'image/png']];
+  const { capture, photos } = await captureOf(who, [...refused, ...accepted]);
+  for (const [index, [name, , , message]] of refused.entries()) {
+    const response = await putPhoto(who, capture.id, photos[index].image, photos[index].bytes);
+    assert.equal(response.status, 400, name);
+    assert.match((await response.json()).error, message, name);
+  }
+  assert.deepEqual(await listKeys(`${capture.id}/`), [], 'nothing refused is stored');
+  for (const { name, bytes, image } of photos.slice(refused.length)) assert.equal((await putPhoto(who, capture.id, image, bytes)).status, 200, name);
+  const { capture: row } = await (await request(`captures/${capture.id}`, 'GET', null, as(who))).json();
+  assert.equal(row.uploaded_count, 12 - refused.length);
+});
+
+test('S18a (F4): concurrent PUTs of one photo leave exactly the object its row references', async () => {
+  const who = 'photo-race@example.invalid';
+  const { capture, photos } = await captureOf(who);
+  for (const { image, bytes } of photos) assert.equal((await putPhoto(who, capture.id, image, bytes)).status, 200);
+  const target = photos[0].image;
+  // Both re-uploads read the row (and its current object key) before either stores anything…
+  const racers = [heldRequest(`captures/${capture.id}/images/${target.id}`, as(who), png.length), heldRequest(`captures/${capture.id}/images/${target.id}`, as(who), png.length)];
+  for (const racer of racers) racer.send(png.subarray(0, 10));
+  await settle();
+  // …then both finish. One moves the reference; the other deletes the object it stored.
+  for (const racer of racers) { racer.send(png.subarray(10)); racer.end(); }
+  assert.deepEqual((await Promise.all(racers.map(r => r.response))).map(r => r.status), [200, 200]);
+  const keys = await listKeys(`${capture.id}/uploads/${target.id}/`);
+  const row = await (await mf.getD1Database('DB')).prepare('SELECT object_key, uploaded FROM images WHERE id=?').bind(target.id).first();
+  assert.deepEqual(keys, [row.object_key], 'no object is left that nothing references');
+  assert.equal(row.uploaded, 1);
+  const served = await request(`captures/${capture.id}/images/${target.id}`, 'GET', null, as(who));
+  assert.deepEqual(Buffer.from(await served.arrayBuffer()), png);
+  assert.equal((await (await request(`captures/${capture.id}`, 'GET', null, as(who))).json()).capture.uploaded_count, 12);
+});
+
+/** A request body with no Content-Length (sent chunked), fed by hand. */
+function streamedRequest(path, headers, method = 'POST') {
+  let controller;
+  const body = new ReadableStream({ start(c) { controller = c; } });
+  const response = mf.dispatchFetch(`http://localhost/api/${path}`, { method, headers, body, duplex: 'half' });
+  return { response, send: bytes => controller.enqueue(new Uint8Array(bytes)), end: () => { try { controller.close(); } catch { /* already cancelled */ } } };
+}
+const within = (promise, ms) => Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))]);
+
+test('S18a (F5): the claim body is capped while it streams, before anything is claimed', async () => {
+  const { capture } = await (async () => {
+    const made = await captureOf('claim-cap@example.invalid');
+    for (const { image, bytes } of made.photos) await putPhoto('claim-cap@example.invalid', made.capture.id, image, bytes);
+    assert.equal((await request(`captures/${made.capture.id}/submit`, 'POST', null, as('claim-cap@example.invalid'))).status, 200);
+    return made;
+  })();
+  const held = streamedRequest('worker/claim', { authorization: `Bearer ${token}` });
+  held.send(Buffer.from('{"preview":true,"padding":"'));
+  held.send(Buffer.alloc(5000, 0x61));
+  // The body never ends: only a reader that stops at the cap can answer.
+  const response = await within(held.response, 5000);
+  held.end();
+  assert.ok(response, 'answered before the body ended');
+  assert.equal(response.status, 413);
+  assert.equal((await (await request(`captures/${capture.id}`, 'GET', null, as('claim-cap@example.invalid'))).json()).capture.status, 'queued', 'nothing was claimed');
+  // A normal claim still works.
+  const job = await claim(capture.id);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'failed', error: 'test cleanup' }, job.lease)).status, 200);
+});
+
+test('S18a (F6): a result PLY must be binary little-endian Gaussian, exactly as long as its header says', async () => {
+  const { capture, job } = await queuedAndClaimed();
+  await toExporting(job);
+  const floats = ['x', 'y', 'z', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'f_dc_0', 'f_dc_1', 'f_dc_2'].map(p => `property float ${p}`);
+  const body = (count, stride = 56) => Buffer.alloc(count * stride);
+  const one = splatPly(5);
+  const refused = {
+    ascii: Buffer.concat([plyHeader({ format: 'format ascii 1.0' }), body(1)]),
+    'big-endian': Buffer.concat([plyHeader({ format: 'format binary_big_endian 1.0' }), body(1)]),
+    'no format line': Buffer.concat([plyHeader({ format: 'comment no format' }), body(1)]),
+    'two format lines': Buffer.concat([plyHeader({ format: 'format binary_little_endian 1.0\nformat binary_little_endian 1.0' }), body(1)]),
+    'over 10 million splats': Buffer.concat([plyHeader({ count: 10_000_001 }), body(1)]),
+    'an absurd count': Buffer.concat([plyHeader({ count: '99999999999999999999' }), body(1)]),
+    'zero splats': plyHeader({ count: 0 }),
+    'a second vertex element': Buffer.concat([plyHeader({ format: 'format binary_little_endian 1.0\nelement vertex 1' }), body(1)]),
+    'a non-empty face element': Buffer.concat([plyHeader({ properties: [...floats, 'element face 1', 'property uchar n'] }), body(1), Buffer.alloc(1)]),
+    short: one.subarray(0, one.length - 4),
+    padded: Buffer.concat([one, Buffer.alloc(4)]),
+    'a list property': Buffer.concat([plyHeader({ properties: [...floats, 'property list uchar int extra'] }), body(1)]),
+    'a duplicate property': Buffer.concat([plyHeader({ properties: [...floats, 'property float x'] }), body(1, 60)]),
+    'a double position': Buffer.concat([plyHeader({ properties: floats.map(p => p === 'property float x' ? 'property double x' : p) }), body(1, 60)]),
+    'an unknown type': Buffer.concat([plyHeader({ properties: [...floats, 'property quad w'] }), body(1, 60)]),
+    'a missing property': Buffer.concat([plyHeader({ properties: floats.slice(1) }), body(1, 52)]),
+    'a binary header byte': Buffer.concat([Buffer.from('ply\ncomment \x01\n'), plyHeader().subarray(4), body(1)]),
+    'no end_header': Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex 1\n${floats.join('\n')}\n`.padEnd(17000, 'x')),
+  };
+  for (const [name, bytes] of Object.entries(refused)) {
+    const response = await worker(`${job.id}/result`, 'PUT', bytes, job.lease);
+    assert.equal(response.status, 400, name);
+    assert.match((await response.json()).error, /binary little-endian Gaussian-splat PLY/, name);
+  }
+  assert.deepEqual(await listKeys(`${capture.id}/attempts/`), [], 'nothing refused is stored');
+  // A real export: comments, spherical harmonics, a byte-sized extra and an empty face element, two splats.
+  const extras = [...Array.from({ length: 9 }, (_, i) => `property float f_rest_${i}`), 'property uchar flags'];
+  const header = Buffer.from(`ply\r\ncomment written by a trainer\r\nformat binary_little_endian 1.0\r\nelement vertex 2\r\n${[...floats, ...extras].join('\r\n')}\r\nelement face 0\r\nend_header\r\n`);
+  const valid = Buffer.concat([header, body(2, 56 + 9 * 4 + 1)]);
+  assert.equal((await worker(`${job.id}/result`, 'PUT', valid, job.lease)).status, 200);
+  assert.equal((await (await request(`captures/${capture.id}`)).json()).capture.status, 'ready');
+});
+
+test('S18a (F2): an owner may have 10 captures uploading or processing at once', async () => {
+  const who = 'busy-owner@example.invalid';
+  const ids = [];
+  for (let i = 0; i < 9; i++) ids.push((await captureOf(who)).capture.id);
+  // The cap is inside the INSERT, so concurrent creates cannot both take the last slot.
+  const racing = await Promise.all(Array.from({ length: 3 }, () => request('captures', 'POST', manifest(), as(who))));
+  assert.deepEqual(racing.map(r => r.status).sort(), [201, 409, 409]);
+  for (const response of racing.filter(r => r.status === 409)) {
+    assert.match((await response.json()).error, /^You already have 10 captures uploading or processing\. Wait for one to finish, or delete one that is still uploading/);
+  }
+  const video = await request('captures', 'POST', { name: 'Clip', source: 'video', video: { name: 'clip.mp4', bytes: 1024, mime: 'video/mp4' } }, as(who));
+  assert.equal(video.status, 409);
+  const db = await mf.getD1Database('DB');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM captures WHERE owner=?").bind(who).first()).n, 10, 'no row and no photo rows for refused creates');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM images WHERE capture_id IN (SELECT id FROM captures WHERE owner=?)").bind(who).first()).n, 120);
+  // Another owner is unaffected; a deleted capture frees its slot; a ready or failed one does not hold one.
+  assert.equal((await request('captures', 'POST', manifest(), as('someone-else@example.invalid'))).status, 201);
+  assert.equal((await request(`captures/${ids[0]}`, 'DELETE', null, as(who))).status, 200);
+  await db.prepare("UPDATE captures SET status='ready' WHERE id=?").bind(ids[1]).run();
+  await db.prepare("UPDATE captures SET status='failed' WHERE id=?").bind(ids[2]).run();
+  for (let i = 0; i < 3; i++) assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 201);
+  assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 409);
+  // Resubmitting the failed capture would make 11 active: refused with the same message, and it stays failed.
+  const resubmit = await request(`captures/${ids[2]}/submit`, 'POST', null, as(who));
+  assert.equal(resubmit.status, 409);
+  assert.match((await resubmit.json()).error, /^You already have 10 captures/);
+  assert.equal((await db.prepare('SELECT status FROM captures WHERE id=?').bind(ids[2]).first()).status, 'failed');
+  // Clean up: nothing of this owner stays active for later tests.
+  await db.prepare("UPDATE captures SET status='failed' WHERE owner=? AND status='uploading'").bind(who).run();
+});
+
+test('S18a (F2): an owner may keep at most 20 GB', async () => {
+  const who = 'full-owner@example.invalid';
+  const db = await mf.getD1Database('DB');
+  const cap = 20 * 1024 ** 3;
+  const photos = 12 * png.length;
+  // A stored result that leaves room for exactly one more 12-photo capture.
+  await db.prepare("INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,result_key,result_bytes) VALUES ('quota-ready',?,'Big','ready',?,?,0,'quota-ready/result.ply',?)")
+    .bind(who, Date.now(), Date.now(), cap - photos - photos + 1).run();
+  assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 201);
+  const full = await request('captures', 'POST', manifest(), as(who));
+  assert.equal(full.status, 409);
+  assert.match((await full.json()).error, /^This capture would take your storage past 20 GB \(20\.0 GB used\)\. Delete captures you no longer need/);
+  const video = await request('captures', 'POST', { name: 'Clip', source: 'video', video: { name: 'clip.mp4', bytes: 1024, mime: 'video/mp4' } }, as(who));
+  assert.equal(video.status, 409);
+  // Deleting the big capture frees its bytes at once.
+  assert.equal((await request('captures/quota-ready', 'DELETE', null, as(who))).status, 200);
+  assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 201);
+  await db.prepare("UPDATE captures SET status='failed' WHERE owner=? AND status='uploading'").bind(who).run();
 });
