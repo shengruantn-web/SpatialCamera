@@ -240,7 +240,7 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     const bucket = await fresh.getR2Bucket('BUCKET');
     await bucket.put('legacy/result.ply', splat(7));
     await bucket.put('legacy/images/img', png);
-    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */, '0008_stage_checkpoints.sql' /* S13 */]);
+    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */, '0008_stage_checkpoints.sql' /* S13 */, '0009_owner_dispatch.sql' /* S24 */]);
     assert.deepEqual(await applyMigrations(db), []);
     const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'").all()).results.map(r => r.name).sort();
     assert.deepEqual(indexes, ['captures_gc_pending_idx', 'captures_owner_created_idx', 'captures_status_created_idx', 'captures_status_updated_idx', 'images_capture_uploaded_idx', 'shares_capture_created_idx', 'shares_token_hash_idx' /* S8 */]);

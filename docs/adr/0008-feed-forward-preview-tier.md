@@ -1,7 +1,7 @@
 # ADR-0008: Add a feed-forward preview tier before optimisation-based training
 
 **Date**: 2026-11-16
-**Status**: accepted (2026-11-22); amended 2026-12-04 (S11, see the end)
+**Status**: accepted (2026-11-22); amended 2026-12-04 (S11, see the end); amendment accepted for the sandbox under delegated authority, 2026-12-12
 **Deciders**: project owner (accepted 2026-11-22)
 
 ## Context

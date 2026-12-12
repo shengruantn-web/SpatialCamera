@@ -295,7 +295,13 @@ async function purgeCapture(env: Pick<ApiEnv, "DB" | "BUCKET">, id: string, sinc
     spend(budget);
     const images = env.DB.prepare("DELETE FROM images WHERE capture_id=? AND EXISTS (SELECT 1 FROM captures WHERE id=? AND status='deleting')").bind(id, id);
     if (listedAt - since > PURGE_GRACE_MS) {
-      await env.DB.batch([images, env.DB.prepare("DELETE FROM captures WHERE id=? AND status='deleting'").bind(id)]);
+      await env.DB.batch([
+        images,
+        // Remove scheduling identity only with its last capture, in the same transaction.
+        env.DB.prepare(`DELETE FROM owner_dispatch WHERE owner=(SELECT owner FROM captures WHERE id=? AND status='deleting')
+          AND NOT EXISTS (SELECT 1 FROM captures WHERE captures.owner=owner_dispatch.owner AND id!=?)`).bind(id, id),
+        env.DB.prepare("DELETE FROM captures WHERE id=? AND status='deleting'").bind(id),
+      ]);
       return "removed";
     }
     await env.DB.batch([images, env.DB.prepare("UPDATE captures SET gc_pending=0,video_upload_id=NULL WHERE id=? AND status='deleting'").bind(id)]);
@@ -783,9 +789,22 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         const stage = asked && typeof asked === "object" && asked.preview === true ? "previewing" : "aligning";
         // `stage` is one of the two literals above, so naming its column is safe.
         // S13: the claim keeps the capture's alignment checkpoint (it is not an attempt's) and offers it.
-        const job = await env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=? WHERE id=(SELECT id FROM captures WHERE status='queued' ORDER BY created_at LIMIT 1) AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime,checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs`)
-          .bind(lease, now, now).first<{ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }
-            & { checkpoint_key: string | null; checkpoint_bytes: number | null; checkpoint_backend: string | null; checkpoint_version: string | null; checkpoint_inputs: string | null }>();
+        // S24: least recently served owner, then FIFO by submission within that owner.
+        // D1 batches are transactions: concurrent workers cannot observe a claim without its turn.
+        // A turn is a job start, not a GPU-time promise. New owners start ahead of served owners.
+        const [claimedRows] = await env.DB.batch([
+          env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=?
+            WHERE id=(SELECT c.id FROM captures c LEFT JOIN owner_dispatch d ON d.owner=c.owner WHERE c.status='queued'
+              ORDER BY COALESCE(d.last_turn,0),COALESCE(c.queued_at,c.created_at),c.created_at,c.id LIMIT 1)
+            AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime,checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs`)
+            .bind(lease, now, now),
+          env.DB.prepare(`INSERT INTO owner_dispatch (owner,last_turn)
+            SELECT owner,(SELECT COALESCE(MAX(last_turn),0)+1 FROM owner_dispatch) FROM captures
+            WHERE status=? AND updated_at=? AND lease=?
+            ON CONFLICT(owner) DO UPDATE SET last_turn=excluded.last_turn`).bind(stage, now, lease),
+        ]);
+        const job = claimedRows.results[0] as ({ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }
+          & { checkpoint_key: string | null; checkpoint_bytes: number | null; checkpoint_backend: string | null; checkpoint_version: string | null; checkpoint_inputs: string | null }) | undefined;
         if (!job) return json({ job: null });
         const { video_bytes: bytes, video_mime: mime, checkpoint_key: checkpointKey, checkpoint_bytes: checkpointBytes, checkpoint_backend: backend,
           checkpoint_version: version, checkpoint_inputs: inputs, ...claimed } = job;

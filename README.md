@@ -27,6 +27,12 @@ The 3D scene is a *splat*, short for Gaussian splat: a cloud of small, soft, col
 
 Location (GPS) is removed from JPEG photos in your browser before they upload. PNG photos and videos upload as they are. A video is deleted once its scene is ready, unless you tick **Keep the original video**.
 
+## Lab pilots
+
+The initial lab offering is a private capture and reconstruction pilot, with one dedicated deployment per lab and a trusted operator running its GPU workers. Each lab gets a separate database, bucket, gateway access list and worker secret. The operator can access uploaded photos and videos; the worker secret is deployment-wide and must never be given to capture users. Accounts remain separated in the owner API. Queued accounts take turns starting jobs, with submission order within each account; this does not guarantee equal GPU time.
+
+A viewable splat is not yet a calibrated research dataset. Registered-camera export, provenance and rights attestations, benchmark evidence and customer acceptance remain explicit gates in the [lab-pilot plan](docs/plan/lab-pilot.md). Metric scale and independent pose accuracy are outside the pilot scope. See the [launch checklist](docs/LAUNCH.md) before inviting a lab or publishing a site.
+
 ## Run a site or a processor
 
 - **Operators** host the site. [docs/DEPLOY.md](docs/DEPLOY.md) covers hosting, secrets, the sign-in gateway, database migrations and the checks after a deploy.
@@ -210,7 +216,7 @@ All endpoints require `Authorization: Bearer <WORKER_TOKEN>`. After claiming, se
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | GET | `/api/worker/status` | Operator status: capture counts by status, the oldest queued capture's age, stuck deletions, failures in the last 24 hours, captures whose garbage collection gave up, and the ages of the last GPU worker call and the last cron run. Counts and ages only, no owner data; records no worker heartbeat (spec §7.17) |
-| POST | `/api/worker/claim` | Atomically claim the oldest queued capture; returns job or null. Body `{ "preview": true }` claims into `previewing` (at most 4 KB, else 413). The job's `checkpoint` is `{ backend, version, inputs, bytes }` when an earlier attempt saved its alignment, else null |
+| POST | `/api/worker/claim` | Atomically claim the next capture, taking turns between accounts and using submission order within each account; returns job or null. Body `{ "preview": true }` claims into `previewing` (at most 4 KB, else 413). The job's `checkpoint` is `{ backend, version, inputs, bytes }` when an earlier attempt saved its alignment, else null |
 | GET | `/api/worker/:id/images/:imageId` | Download a source photo |
 | GET | `/api/worker/:id/video` | Video captures (`source_kind: "video"`, `images: []`): download the source video |
 | GET | `/api/worker/:id/checkpoint` | Download the capture's saved alignment (gzip tar); 404 if there is none |

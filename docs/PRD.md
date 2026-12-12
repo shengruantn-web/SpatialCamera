@@ -1,18 +1,21 @@
-# Spatial Camera — Product Requirements (DRAFT)
+# Spatial Camera product requirements
 
-**Status**: draft, reconstructed from `README.md`, the code at commit `5d136af`, and the 2026-11-16 progress review. Items marked **[OPEN]** need a product owner decision.
-**Last updated**: 2026-12-06
+**Working PRD · 2026-12-12.** The current release target is a working sandbox for the capture-to-scene workflow. The first commercial milestone is an invitation-only evaluation for one spatial-intelligence lab. Buyer demand and paid acceptance still need direct evidence. The consumer capture and sharing experience remains part of the product. [Pilot plan and acceptance criteria](plan/lab-pilot.md)
 
 ## 1. Problem
 
-People want to keep a place or object "as it felt", not as a flat photo. Gaussian splatting can turn ordinary photos into an explorable 3D scene, but today it needs a CUDA machine, command-line tools, and expertise in capture technique. Most casual captures fail silently at camera alignment.
+Researchers evaluating 3D reconstruction need to decide whether to use a capture, repair their processing, or ask someone to reshoot. A viewable scene answers only part of that question. They also need to know which frames aligned, what coordinate system describes the cameras, and which assets their lab is permitted to use. Our hypothesis is that a small lab will pay to shorten the path from field capture to an independently readable evaluation set.
+
+The same capture flow lets someone keep a place or object as an explorable scene. Contributors can shoot on a phone, see why a job is waiting or failed, and inspect its result without running reconstruction tools themselves.
 
 ## 2. Target users
 
 | Persona | Need | Priority |
 |---|---|---|
-| Memory keeper | Capture a room, a garden, or an heirloom and revisit it later | Primary (assumed from UI copy: "Places worth keeping") |
-| Creator / hobbyist | Produce splats to share or embed | Secondary |
+| Spatial-intelligence research engineer | Import a batch of captures, inspect failures and compare the results in an existing lab workflow | Primary evaluator for the paid pilot |
+| Research lead or lab operator | Decide whether staff time saved and usable output justify paying for a dedicated deployment | Proposed buyer, to validate with the evaluator |
+| Field contributor or memory keeper | Capture a static place or object on a phone and revisit it in the viewer | Primary Studio user |
+| Creator / hobbyist | Produce splats to share or embed | Existing secondary audience |
 | Professional (real estate, heritage, e-commerce) | Repeatable quality, sharing, branding | Out of scope for v1 |
 
 ## 3. Product principles
@@ -24,7 +27,7 @@ People want to keep a place or object "as it felt", not as a flat photo. Gaussia
 
 ## 4. User journey and requirements
 
-Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-07, after S0–S16; see [the delivery plan](plan/M0-M1-delivery.md))
+✅ implemented · 🟡 partially evidenced · ❌ planned. These statuses describe software. Deployed and field acceptance have separate gates in the [delivery plan](plan/M0-M1-delivery.md) and [pilot plan](plan/lab-pilot.md).
 
 ### J1 Capture
 | ID | Requirement | Status |
@@ -76,16 +79,28 @@ Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-07, after S0�
 | X1 | Owner-scoped auth via hosting gateway | ✅ |
 | X2 | Stage timing and success metrics recorded per capture | ✅ per-stage timestamps and alignment ratio on each capture (S2, S4 follow-ups); owner metrics (`GET /api/metrics`: success rate, median alignment ratio, stage durations, delivered bytes) shown in the library (S15) |
 | X3 | CI runs typecheck, lint, API and browser tests | ✅ CI runs typecheck, lint, the API/client tests, the worker tests and the build (S3), and the Playwright suite against hermetic fixtures in a `browser` job (S16) |
+| X4 | Bound resource use and support deployment, cleanup and incident handling | ✅ S17–S23 added input and storage limits, worker cleanup, owner quotas, cron/worker health, accessibility checks and runbooks. The operator must still verify the gateway and production worker on the actual deployment. [Deployment guide](DEPLOY.md) |
 
-## 5. Success metrics (per-capture data recorded since S2; aggregated per owner by `GET /api/metrics` since S15, except time to first preview and cost)
+### J6 Evaluate a capture in a research lab
 
-| Metric | Definition | v1 target **[OPEN]** |
+| ID | Requirement | Evidence or next acceptance test |
 |---|---|---|
-| Time to first view | Upload complete → first splats rendered | Preview < 2 min; refined < 20 min on a 24 GB GPU |
-| Capture success rate | Captures reaching `ready` ÷ captures submitted | ≥ 80% |
-| Alignment ratio | Registered ÷ submitted photos | Median ≥ 90% |
-| Delivered size | Bytes the viewer downloads before first render | < 15 MB |
-| Cost per capture | GPU-minutes × rate + storage | Measured, then budgeted |
+| R6.1 | Tell contributors who operates the processor and which captures it can access | Dedicated deployment per lab, one trusted operator, and fair scheduling by job starts. Verify the named operator and separation of resources at deployment. [ADR-0011](adr/0011-single-operator-lab-deployments.md) |
+| R6.2 | Download an owner-only record of a finished or failed capture | ❌ Planned versioned JSON report covering observed stages, registration ratio and available outputs. The Studio already shows aggregate and per-capture data. |
+| R6.3 | Open the registered images and estimated cameras in the evaluator’s tool | ❌ Planned photo export with image hashes, camera convention, scale status and a recorded import test. The current worker checkpoint supports retries. |
+| R6.4 | Determine whether a second batch is worth buying | ❌ A named evaluator must compare staff time and usable captures against the lab’s existing workflow and record an acceptance or rejection. |
+
+## 5. Success metrics
+
+These are engineering targets. Record the cohort, hardware, sample counts and failures alongside any result. The pilot adds downstream import success, hands-on time and cost per **accepted** scene. [Pilot measurement protocol](plan/lab-pilot.md)
+
+| Metric | What we measure today | Target or missing measurement |
+|---|---|---|
+| Time to result | Median from queued to refined result stored. The browser’s first rendered frame needs separate instrumentation or observation. | Preview visible in < 2 min. Refined result stored in < 20 min on the reference 24 GB GPU, still unverified. |
+| Capture success rate | Ready ÷ (ready + failed) in owner metrics. The fixed pilot batch also counts every submitted scene and identifies unfinished ones. | ≥ 80% |
+| Alignment ratio | Worker-reported fraction of alignment input frames registered. For video the worker selects frames first. | Median ≥ 90% |
+| Delivered size | Size of the full SPZ, or PLY where only that file exists. The browser may show a coarse LOD first. | Median full viewing file < 15 MiB. Measure first-render transfer separately. |
+| Cost per capture | Operator records worker occupancy, compute and storage rates, and support time for the pilot batch. | Establish cost per accepted scene before quoting repeat work. |
 
 ## 6. Non-goals for v1
 
@@ -93,6 +108,7 @@ Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-07, after S0�
 - Editing, segmentation, or relighting of splats.
 - Dynamic or time-varying scenes (one capture per visit).
 - Public discovery feed.
+- Survey-grade measurements, georeferenced poses and synchronized depth or IMU. The first lab pilot targets static monocular captures.
 
 ## 7. Constraints
 
@@ -100,21 +116,22 @@ Status key: ✅ done · 🟡 partial · ❌ missing (as of 2026-12-07, after S0�
 - Reconstruction runs on a separate, user-operated machine (ADR-0001, ADR-0004).
 - Limits today: 12–200 photos, 20 MB/photo, 1 GB/capture, 90 MB/result.
 
-## 8. Release plan
+## 8. Release plan and evidence
 
-| Milestone | Scope | Exit criterion |
+| Milestone | Scope | Exit evidence |
 |---|---|---|
-| M0 Prove the loop | Fix spec §5 issues 1–3; commit Mac backend; CI | 10 real captures reach `ready` on both backends |
-| M1 Fast to view | SPZ + LOD delivery (ADR-0007), concurrent uploads, adaptive polling, DB hot-path fixes | Delivered size and time-to-first-view targets met |
-| M2 Easier capture | HEIC, camera capture, pre-upload checks, video input | Capture success rate ≥ 80% |
-| M3 Instant preview | Feed-forward preview tier (ADR-0008) | Preview < 2 min |
-| M4 Share | Delete/rename, share links, embeds | Opt-in sharing live |
+| M0 Prove the loop | Durable acquisition and reconstruction | A Mac photo capture reached `ready` locally in 21.9 min. The original target of ten real captures on both backends remains open. [Run log](plan/runs/2026-11-22-s4-e2e.md) |
+| M1–M3 Fast viewing and easier capture | Compressed delivery, phone photos/video, preflight checks and Mac preview | One local scene demonstrates preview and size. Validate the metrics above on a declared cohort. [Preview run](plan/runs/2026-12-04-s11-preview.md) · [Size comparison](plan/runs/2026-11-22-s5-spz-size.md) |
+| M4–M5 Share and maintain | Opt-in links, embeds, deletion, progress, retry checkpoints and metrics | Implemented. A retry of the same 64-photo dataset reused its alignment on Mac. [Reuse run](plan/runs/2026-12-06-s13-reuse.md) |
+| M6 Release 0.4.0 in the sandbox | Operator, safety and quality work through S25 | Review the exact candidate, run the integrated checks and record a sandbox workflow with permitted test inputs. Real-world operator, legal and commercial facts are deferred to external onboarding. [Launch runbook](LAUNCH.md) |
+| Lab evaluation | Dedicated deployment, owner report, registered-image export and one measured batch | Evaluator independently imports a scene and signs off on agreed outputs. A repeat order is separate commercial evidence. [Pilot gates](plan/lab-pilot.md) |
 
-## 9. Open questions (resolved 2026-11-22)
+## 9. Product decisions
 
-The owner accepted ADRs 0008–0010 on 2026-11-22. Q2 and Q4 follow from those ADRs. Q1 and Q3 adopt this PRD's working assumptions and can be overridden.
+The owner accepted ADRs 0008–0010 on 2026-11-22. The dedicated pilot deployment follows ADR-0011 and the current commercial objective.
 
-1. **Persona and mobile capture** (default, overridable): the memory keeper is the primary persona. Mobile capture (R1.4) and video (R1.5) are in v1 scope as part of M2.
+1. **Audience.** The 2026-12-12 commercial objective prioritizes research-lab evaluation. Mobile capture (R1.4) and video (R1.5) serve field contributors and the existing consumer use case.
 2. **Preview tier**: yes (ADR-0008). Before shipping, the chosen model's licence must be checked and permit our use. A model that fails the check is not shipped.
 3. **Retention** (default, overridable): source photos stay until the owner deletes the capture (R5.3). A source video is deleted once frames are extracted, unless the owner chooses to keep it (ADR-0009). As built (S10), it is deleted when the capture is published, and a failed capture keeps it for a retry (ADR-0009 implementation status).
-4. **Sharing**: anonymous viewers via opt-in, revocable share tokens (ADR-0010). Source photos and the PLY are never served on share links unless the owner enables it.
+4. **Sharing.** An owner can enable PLY downloads on a revocable scene link. Source photos, video, capture reports and research packages stay outside the share surface. [ADR-0010](adr/0010-opt-in-share-links.md)
+5. **Lab deployment.** Keep each pilot lab’s gateway audience, storage, database and worker secret separate. Supplier identity, support contacts, actual retention and the terms for using customer data need verified operator and customer input before accepting their material.

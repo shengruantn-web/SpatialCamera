@@ -52,13 +52,14 @@ test('a queued capture says who runs the processor and what happens next', async
     await openStudio(page);
     const note = page.locator('.processor-note');
     await expect(note).toContainText(processor ? 'Processor connected' : 'Processor not connected');
+    await expect(page.locator('.intro')).toContainText('This site’s operator can access the photos and videos you upload.');
     await expect(note).toContainText('a computer with a graphics card (GPU), run by this site’s operator');
     await expect(page.getByRole('button', { name: 'Rotate scene' })).toBeEnabled({ timeout: 45000 });
     await page.getByRole('button', { name: 'My captures' }).click();
     await page.locator('.capture-row').first().click();
     await expect(page.getByRole('heading', { name: 'Kitchen corner' })).toBeVisible();
     await expect(page.locator('.stage-list .current')).toContainText(processor
-      ? 'The processor takes captures oldest first.'
+      ? 'The processor takes turns between accounts with captures waiting.'
       : 'No processor is connected right now. Processing starts on its own when this site’s operator connects one.');
     await page.unrouteAll();
   }

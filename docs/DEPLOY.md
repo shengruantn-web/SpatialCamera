@@ -11,6 +11,12 @@ This runbook takes a merged `main` to a verified live site. Each step says who d
 
 **SQL in this file.** Run it with `npx wrangler d1 execute "$D1_NAME" --remote --command "<SQL>"`, or in the host's database console. `$D1_NAME` is the production database's name (step 2). Every query here reads only, except where a step says it writes.
 
+## Lab isolation and scheduling (S24)
+
+For an invited lab pilot, provision a separate Sites deployment, D1 database, R2 bucket, gateway allowlist and `WORKER_TOKEN` for that lab. All reconstruction machines belong to its trusted operator. The token can claim any account's job in that deployment; it is not an end-user or tenant-scoped credential. Do not connect an untrusted customer's GPU to a shared deployment. See [ADR-0011](adr/0011-single-operator-lab-deployments.md).
+
+Migration `0009_owner_dispatch` creates the owner scheduling table without a backfill. Apply it before the new API runs. Claims and scheduling turns commit in a single transaction. Existing leased jobs continue; rolling back the API leaves the table harmlessly unused. Verify at least two allowlisted accounts with uneven queue lengths: each account gets a job start before a continuously queued account gets its next turn. Also verify that direct origins and any Workers preview/development aliases cannot bypass the gateway with a forged identity header. Record the proof in the release evidence. Job duration is not balanced and running jobs are not preempted.
+
 ## Every deploy, in short
 
 1. If the release adds a migration, record a D1 bookmark (step 4). If its CHANGELOG says to drain the queue, drain it (step 3).
@@ -27,7 +33,7 @@ The first deploy also needs steps 7 to 11 once.
 | Sites project | `.openai/hosting.json` `project_id` (`appgprj_6abcd2cb5ec88191b90720e2ef52d77b`) | The project that serves the site |
 | D1 database, binding `DB` | `.openai/hosting.json`, `vite.config.ts` | Bound by the host. `site-creator-d1` and the all-zero id in `vite.config.ts` are local placeholders |
 | R2 bucket, binding `BUCKET` | `.openai/hosting.json`, `vite.config.ts` | Bound by the host. `site-creator-r2` is the local placeholder |
-| Migrations | `drizzle/0000…0008`, in `drizzle/meta/_journal.json` order | The build copies them to `dist/.openai/drizzle` for the host |
+| Migrations | `drizzle/0000…0009`, in `drizzle/meta/_journal.json` order | The build copies them to `dist/.openai/drizzle` for the host |
 | Cron Trigger | `vite.config.ts` `triggers.crons` | `*/5 * * * *` |
 | Rate limiter, binding `SHARE_LIMITER` | `vite.config.ts` `ratelimits` | Namespace `1001`, 120 requests per 60 s per client IP |
 | `WORKER_TOKEN` secret | Host secret | At least 32 random characters, the same value on the GPU machine |

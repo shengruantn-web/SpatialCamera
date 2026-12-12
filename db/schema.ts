@@ -91,6 +91,11 @@ export const workerHealth = sqliteTable("worker_health", {
   id: text("id").primaryKey(),
   lastSeen: integer("last_seen").notNull(),
 });
+// S24: durable turn order, independent of retries, wall clocks and deleted attempts.
+export const ownerDispatch = sqliteTable("owner_dispatch", {
+  owner: text("owner").primaryKey(),
+  lastTurn: integer("last_turn").notNull(),
+});
 // S8 (ADR-0010): read-only share links. The token is a bearer secret shown to the owner once; only its
 // SHA-256 is stored, so a database leak does not reveal live links. Deleting a capture deletes its links.
 export const shares = sqliteTable("shares", {

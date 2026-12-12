@@ -1,10 +1,12 @@
 # Set up a processor
 
-A Spatial Camera site needs a processor to turn photos into 3D scenes. The processor is a computer with a graphics card (GPU) that runs `gpu-worker/worker.py`. The worker asks the site for the oldest queued capture, downloads its photos, builds the scene, uploads the result and asks for the next one. It connects out to the site, so the computer needs no open ports.
+A Spatial Camera site needs a processor to turn photos into 3D scenes. The processor is a computer with a graphics card (GPU) that runs `gpu-worker/worker.py`. The worker asks the site for the next queued capture, taking turns between accounts and using submission order within each account, downloads its photos, builds the scene, uploads the result and asks for the next one. It connects out to the site, so the computer needs no open ports.
 
 This guide takes one computer from nothing to a processor that starts by itself. You run commands in a terminal, but you do not change any code. Each setup step ends with a way to tell it worked.
 
 The worker deletes a capture's photos and working files from the computer when its job ends. While a job runs, the photos are on the computer's disk.
+
+The deployment's worker token gives its trusted operator access to every account's queued inputs. Do not share it with capture users or reuse it across labs. For lab pilots, use separate deployments, D1 databases, R2 buckets, gateway access lists and worker tokens (ADR-0011).
 
 ## Choose a computer
 
@@ -264,7 +266,7 @@ Update when the operator deploys a new version of the site.
 | `error: Missing ns-process-data. Run npm run setup:mac for Brush, or use a CUDA-enabled Nerfstudio environment.` (or another `ns-` command, `colmap`, `ffmpeg` or `nvidia-smi`) | The worker is not running inside the Nerfstudio environment. By hand, run `conda activate nerfstudio` first. As a service, check the `PATH` line |
 | `Warning: ffmpeg and ffprobe not found; video captures will fail…` | Install FFmpeg. As a Mac service, check that `PATH` includes `/opt/homebrew/bin` |
 | Works by hand, fails as a Linux service | Activating the conda environment may set variables the service lacks. Compare `env` inside and outside the environment, and add what differs as `Environment=` lines |
-| Captures stay on "Waiting for processor" while it is connected | The processor builds one capture at a time, oldest first. The others wait their turn |
+| Captures stay on "Waiting for processor" while it is connected | Each processor builds one capture at a time. Accounts take turns starting jobs; within an account, submission order applies |
 | A capture failed with "The processor stopped responding" | The worker stopped, crashed or slept for more than 10 minutes during a job. Its owner can retry it from the Studio |
 | A capture failed with "Processing could not finish. Check the GPU worker and retry your capture." | Something unexpected went wrong. The lines before it in the log name the stage. If they mention memory, on a Mac `--max-resolution` (default 1200) and `--max-splats` (default 300000) lower the memory Brush needs. This worker has no memory setting for Nerfstudio |
 

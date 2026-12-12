@@ -1,8 +1,8 @@
 # ADR-0007: Deliver compressed SPZ with progressive LOD; keep PLY as an optional download
 
 **Date**: 2026-11-16
-**Status**: SPZ delivery **implemented** in S5 (2026-11-22, pending owner acceptance); a two-tier progressive LOD **implemented** in S12 (2026-12-07, pending owner acceptance)
-**Deciders**: project owner (pending)
+**Status**: accepted for the sandbox release under delegated authority, 2026-12-12. SPZ implemented in S5; two-tier progressive LOD implemented in S12.
+**Deciders**: orchestrator and Astra product/architecture reviewer under the owner’s delegated authority
 
 ## Context
 
