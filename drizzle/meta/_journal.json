@@ -8,6 +8,69 @@
       "when": 1790759175895,
       "tag": "0000_parched_spencer_smythe",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795355857445,
+      "tag": "0001_api_integrity_hot_path",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795360883186,
+      "tag": "0002_spz_result",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795369431248,
+      "tag": "0003_attempt_keys_gc",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795372314186,
+      "tag": "0004_share_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795375873833,
+      "tag": "0005_video_source",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796375893340,
+      "tag": "0006_preview_tier",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796573396876,
+      "tag": "0007_lod_tier",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796586869602,
+      "tag": "0008_stage_checkpoints",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797080899721,
+      "tag": "0009_owner_dispatch",
+      "breakpoints": true
     }
   ]
 }

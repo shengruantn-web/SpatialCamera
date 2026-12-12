@@ -1,31 +1,43 @@
 {
   "name": "spatial-camera",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
+    "predev": "node db/migrate.mjs",
     "dev": "vinext dev",
     "build": "vinext build",
     "start": "vinext start",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "drizzle-kit generate",
+    "db:migrate:local": "node db/migrate.mjs",
+    "notices": "vinext build && node scripts/third-party-notices.mjs",
+    "notices:check": "node scripts/third-party-notices.mjs --check",
+    "takedown": "node scripts/takedown.mjs",
+    "smoke:prod": "node scripts/smoke-prod.mjs",
+    "launch:check": "node scripts/check-launch.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "playwright test",
+    "setup:mac": "python3 gpu-worker/setup_mac.py",
+    "worker:mac": ".local/venv/bin/python gpu-worker/worker.py --backend brush --env-file .dev.vars"
   },
   "dependencies": {
     "@sparkjsdev/spark": "^2.3.0",
     "drizzle-orm": "0.45.2",
+    "libheif-js": "1.23.5",
     "lucide-react": "^1.49.0",
-    "next": "^16.3.7",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
+    "next": "^16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "three": "^0.186.1"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.37.1",
-    "@cloudflare/workers-types": "^4.20260702.1",
+    "@axe-core/playwright": "^4.14.1",
+    "@cloudflare/vite-plugin": "1.72.2",
+    "@cloudflare/workers-types": "^5.20261201.1",
     "@playwright/test": "^1.63.0",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
@@ -33,18 +45,18 @@
     "@types/react-dom": "19.2.3",
     "@types/three": "^0.186.0",
     "@vitejs/plugin-react": "6.0.2",
-    "@vitejs/plugin-rsc": "0.5.26",
+    "@vitejs/plugin-rsc": "0.5.41",
     "drizzle-kit": "0.31.10",
-    "esbuild": "0.28.0",
+    "esbuild": "0.28.2",
     "eslint": "9.39.4",
     "eslint-config-next": "16.2.6",
-    "miniflare": "4.20260515.0",
-    "react-server-dom-webpack": "19.2.6",
+    "miniflare": "5.20261201.0-beta",
+    "react-server-dom-webpack": "19.3.1",
     "tailwindcss": "4.2.1",
     "typescript": "5.9.3",
-    "vinext": "0.0.50",
-    "vite": "8.0.13",
-    "wrangler": "4.92.0"
+    "vinext": "1.4.8",
+    "vite": "8.4.2",
+    "wrangler": "4.171.0"
   },
   "type": "module"
 }
