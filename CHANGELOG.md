@@ -2,6 +2,12 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.5.0 — 2027-01-01 — Owner capture reports (S26)
+
+- Open a ready or failed capture to see measured alignment and elapsed time when available. **Download capture report** saves a private JSON record of the current attempt. Save it before a retry. See the [v1 contract](docs/specs/capture-pipeline.md#719-owner-capture-report-s26).
+- Updated the development dependency lockfile. An override selects `ws` 8.23.4 where the Cloudflare tools pin 8.23.1. Fixed the deployment checklist to verify the owner dispatch table.
+- No new migration or processor update. Apply through 0009 when upgrading an older site. This sandbox version leaves unrecorded frame counts null. It does not export source media or establish pilot acceptance.
+
 ## 0.4.0 — 2026-12-12 — sandbox engineering release
 
 M6 software delivery through S25. This version prepares the product for sandbox testing; it does not claim a hosted production deployment, calibrated research exports or validated lab demand. Public-launch business facts and physical hardware checks remain tracked in [docs/LAUNCH.md](docs/LAUNCH.md).

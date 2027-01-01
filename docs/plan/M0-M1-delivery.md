@@ -1,4 +1,4 @@
-# Delivery plan: M0–M4
+# Spatial Camera delivery plan
 
 **Owner**: orchestrator with Astra ultra product/release review · **Started**: 2026-11-22 · **Branch**: `m0-m1-delivery` (pushed to `origin` after each shipment; push approved 2026-11-22)
 **Source of truth**: [PRD](../PRD.md), [capture-pipeline spec](../specs/capture-pipeline.md), [ADRs](../adr/README.md)
@@ -81,7 +81,15 @@ D1 resolved by ADR-0011. Public-launch jobs: D2 repository licence and copyright
 
 The owner explicitly deferred nontechnical launch jobs. S25 targets a reviewed, tested 0.4.0 sandbox engineering release. Legal facts, licence selection, contacts, commercial terms and buyer validation remain visible jobs in [the launch runbook](../LAUNCH.md); they do not block sandbox engineering acceptance. They are not represented as resolved. Hosted deployment and real-device/GPU proof are reported separately from local fixtures. The orchestrator reviews agent delivery, resolves engineering blockers, verifies outgoing commits, pushes the task changes and reports each shipment without another routine approval step.
 
-Next commercial milestones and acceptance criteria are in [the lab-pilot plan](lab-pilot.md). Research exports and customer demand remain unimplemented/unverified respectively.
+## M7 — Private lab evaluation (2027-01-01)
+
+The next three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existing Studio workflow and the owner boundary on every download. Review each integrated revision, verify it against disposable storage and record both push and PR CI. A private sandbox release does not qualify the product for customer intake.
+
+| Shipment | User outcome | Release checks |
+|---|---|---|
+| S26 · R6.2 | An owner can save the current attempt and see measured alignment and time in Studio. | Exercise successful, failed, retried, expired, deleted, video and legacy captures. Check that every file link resolves for the owner, the JSON matches its allowlist and a share cannot reach it. Verify on narrow and wide screens. |
+| S27 · R6.3 | A contributor can request a private, portable photo and camera package on the Mac backend. | Tie the exact registered pixels and cameras to the winning result. Test opt-in, unsupported workers, publication, retry, quotas, deletion and isolation. Import with a separate reader and reproject observations. Keep real lab acceptance open until an evaluator repeats it. |
+| S28 · R6.4 | A pilot lead can assess a fixed cohort without discarding unfinished or failed scenes. | Validate saved reports, denominators, repeat attempts, missing values, operator costs and time comparisons. A synthetic rehearsal cannot establish demand or a purchase. |
 
 ## Outstanding hardware, deployment and public-launch evidence
 

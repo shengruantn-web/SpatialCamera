@@ -18,6 +18,9 @@ export interface ApiEnv {
 type Job = {
   id: string; owner: string; name: string; status: string; lease: string | null; image_count: number; updated_at: number;
   result_key: string | null; spz_key: string | null; spz_bytes: number | null; ready_at: number | null;
+  result_bytes: number | null; alignment_ratio: number | null; failed_at: number | null;
+  queued_at: number | null; previewing_at: number | null; aligning_at: number | null;
+  training_at: number | null; exporting_at: number | null;
   // S10 (ADR-0009)
   source_kind: "photos" | "video"; video_key: string | null; video_upload_id: string | null; video_bytes: number | null;
   video_mime: string | null; video_uploaded: number; keep_video: number;
@@ -146,6 +149,33 @@ export const publishedSpzKey = (row: Published) => row.status !== "ready" || row
 /** S12 (ADR-0007): the coarse LOD a ready capture serves before its full scene, if its attempt sent one. */
 export const publishedLodKey = (row: Pick<Job, "status" | "lod_key" | "lod_bytes">) =>
   row.status === "ready" && row.lod_bytes != null ? row.lod_key : null;
+
+/** S26. A portable snapshot of one owner-authorized row. Never spread the row, even on failure:
+ * free-text errors can include worker paths, and the capture's checkpoint can be from another attempt. */
+function captureReport(job: Job) {
+  if (job.status !== "ready" && job.status !== "failed") fail("The capture is still in progress.", 409);
+  const base = `/api/captures/${encodeURIComponent(job.id)}`;
+  const artifacts: Record<string, { bytes: number | null; path: string }> = {};
+  if (job.status === "ready") {
+    artifacts.ply = { bytes: job.result_bytes, path: `${base}/result.ply?download` };
+    if (publishedSpzKey(job)) artifacts.spz = { bytes: job.spz_bytes, path: `${base}/scene` };
+    if (publishedLodKey(job)) artifacts.lod_spz = { bytes: job.lod_bytes, path: `${base}/scene?lod=0` };
+  }
+  return Response.json({
+    schema_version: 1, scope: "current_attempt", capture_id: job.id, source_kind: job.source_kind, status: job.status,
+    declared_photo_count: job.source_kind === "photos" ? job.image_count : null,
+    extracted_frame_count: null, alignment_ratio: job.alignment_ratio,
+    timestamps_ms: {
+      queued: job.queued_at, previewing: job.previewing_at, aligning: job.aligning_at, training: job.training_at,
+      exporting: job.exporting_at, ready: job.ready_at, failed: job.failed_at,
+    },
+    artifacts,
+  }, { headers: {
+    "Content-Disposition": contentDisposition(`capture-${job.id}-report`, "json"),
+    "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+  } });
+}
+
 const GC_LIST_LIMIT = 100;
 const GC_CAPTURES_PER_RUN = 10;
 const GC_PAGES_PER_CAPTURE = 5;
@@ -1043,6 +1073,10 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       await expireCapture(env.DB, id, now);
       job = await loadOwned();
       if (!job) fail("Capture not found.", 404);
+    }
+    if (path.length === 4 && path[3] === "report.json") {
+      if (request.method !== "GET") fail("Use GET to download a report.", 405);
+      return captureReport(job);
     }
     if (path.length === 3 && request.method === "GET") {
       const images = await env.DB.prepare("SELECT id,name,bytes,mime,uploaded FROM images WHERE capture_id=? ORDER BY id").bind(id).all();

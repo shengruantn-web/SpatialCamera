@@ -104,9 +104,10 @@ The host applies `dist/.openai/drizzle` on deploy. The repository cannot show th
 ```sql
 SELECT name FROM d1_migrations ORDER BY id;
 PRAGMA table_info(captures);
+PRAGMA table_info(owner_dispatch);
 ```
 
-*Worked when* the first query lists nine rows, `0000_parched_spencer_smythe.sql` to `0008_stage_checkpoints.sql`, and the second lists a column named `checkpoint_inputs`. That column comes from 0008, the latest migration, so the second check holds even if the host records migrations in another table.
+*Worked when* the first query lists ten rows, `0000_parched_spencer_smythe.sql` through `0009_owner_dispatch.sql`. Check `captures.checkpoint_inputs` from 0008 and both `owner_dispatch.owner` and `owner_dispatch.last_turn` from 0009. Verify the schema directly if the host keeps migration records elsewhere. A missing turn table breaks worker claims.
 
 If the host did not apply them, the API fails on missing columns. Apply them in journal order with wrangler and a local config that is never committed:
 

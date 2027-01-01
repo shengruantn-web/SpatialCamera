@@ -1,6 +1,6 @@
 # Spatial Camera product requirements
 
-**Working PRD · 2026-12-12.** The current release target is a working sandbox for the capture-to-scene workflow. The first commercial milestone is an invitation-only evaluation for one spatial-intelligence lab. Buyer demand and paid acceptance still need direct evidence. The consumer capture and sharing experience remains part of the product. [Pilot plan and acceptance criteria](plan/lab-pilot.md)
+**Working PRD · 2027-01-01.** The sandbox now targets the decision a researcher makes after reconstruction. Can they use this scene, diagnose a failure or request a reshoot? The first commercial milestone is an invitation-only evaluation for one spatial-intelligence lab. Buyer demand and paid acceptance still need direct evidence. The consumer capture and sharing experience remains part of the product. [Pilot plan and acceptance criteria](plan/lab-pilot.md)
 
 ## 1. Problem
 
@@ -86,7 +86,7 @@ The same capture flow lets someone keep a place or object as an explorable scene
 | ID | Requirement | Evidence or next acceptance test |
 |---|---|---|
 | R6.1 | Tell contributors who operates the processor and which captures it can access | Dedicated deployment per lab, one trusted operator, and fair scheduling by job starts. Verify the named operator and separation of resources at deployment. [ADR-0011](adr/0011-single-operator-lab-deployments.md) |
-| R6.2 | Download an owner-only record of a finished or failed capture | ❌ Planned versioned JSON report covering observed stages, registration ratio and available outputs. The Studio already shows aggregate and per-capture data. |
+| R6.2 | Download an owner-only record of a finished or failed capture | ✅ S26. Studio and the authenticated API provide a [v1 JSON report](specs/capture-pipeline.md#719-owner-capture-report-s26) with current-attempt times, registration fraction and available files. Save the report before retrying a failed attempt. |
 | R6.3 | Open the registered images and estimated cameras in the evaluator’s tool | ❌ Planned photo export with image hashes, camera convention, scale status and a recorded import test. The current worker checkpoint supports retries. |
 | R6.4 | Determine whether a second batch is worth buying | ❌ A named evaluator must compare staff time and usable captures against the lab’s existing workflow and record an acceptance or rejection. |
 
@@ -124,7 +124,7 @@ These are engineering targets. Record the cohort, hardware, sample counts and fa
 | M1–M3 Fast viewing and easier capture | Compressed delivery, phone photos/video, preflight checks and Mac preview | One local scene demonstrates preview and size. Validate the metrics above on a declared cohort. [Preview run](plan/runs/2026-12-04-s11-preview.md) · [Size comparison](plan/runs/2026-11-22-s5-spz-size.md) |
 | M4–M5 Share and maintain | Opt-in links, embeds, deletion, progress, retry checkpoints and metrics | Implemented. A retry of the same 64-photo dataset reused its alignment on Mac. [Reuse run](plan/runs/2026-12-06-s13-reuse.md) |
 | M6 Release 0.4.0 in the sandbox | Operator, safety and quality work through S25 | Review the exact candidate, run the integrated checks and record a sandbox workflow with permitted test inputs. Real-world operator, legal and commercial facts are deferred to external onboarding. [Launch runbook](LAUNCH.md) |
-| Lab evaluation | Dedicated deployment, owner report, registered-image export and one measured batch | Evaluator independently imports a scene and signs off on agreed outputs. A repeat order is separate commercial evidence. [Pilot gates](plan/lab-pilot.md) |
+| M7 Lab evaluation | Dedicated deployment, owner report, registered-image export and one measured batch | Evaluator independently imports a scene and signs off on agreed outputs. A repeat order is separate commercial evidence. [Pilot gates](plan/lab-pilot.md) |
 
 ## 9. Product decisions
 

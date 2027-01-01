@@ -14,6 +14,8 @@ The 3D scene is a *splat*, short for Gaussian splat: a cloud of small, soft, col
 6. When a capture says **Ready to explore**, open it. Drag to orbit, scroll or pinch to zoom, and right-drag or two-finger drag to pan. From the keyboard, Tab to the scene and use the arrow keys.
 7. **Download PLY** saves the full-detail file, which other splat viewers and editors can open. **Share** makes a read-only link, or embed code to paste into your own web page. Anyone with the link sees the capture's name.
 
+**Download capture report** appears when you open a ready or failed capture under **My captures**. The report saves the current attempt’s stage times, fraction of photos or selected video frames aligned, and private paths to its published files as JSON. A missing measurement stays null. Save a failed attempt’s report before choosing **Retry reconstruction**. Each retry replaces the previous measurements. A share link cannot open this report. [API fields and units](docs/specs/capture-pipeline.md#719-owner-capture-report-s26)
+
 **Open a splat** shows a splat file you already have (PLY, SPZ, SPLAT or KSPLAT) without uploading it.
 
 ## What a capture needs

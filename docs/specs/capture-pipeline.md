@@ -1,6 +1,6 @@
 # Spec: Capture state machine and worker protocol
 
-**Status**: draft — documents behaviour at commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12), S12 (progressive LOD, §7.13), S13 (retries reuse the alignment, §7.14), S14 (overlap gaps and EXIF, §8), S15 (owner metrics and the share rate-limit binding, §2 and §7.9), S16 (View in VR, §7.15), S18a (API hardening: photo and PLY checks, quotas and request bodies, share CSP, §7.2, §7.3, §7.9 and §7.16), S18b (GPU worker hardening: transport, cleanup and input caps, §3, §4 and §7.11) S19 (legal pages, gateway paths and takedown, §7.9; third-party notices, §8.1; location removal, §8.4), S21 (share page title, link previews, footer and error pages, §7.9) S20 (operator status, cron heartbeat and production smoke checks, §7.17) S22 (signed-out sessions and download names, §2) S22b (viewer teardown during a load, and hand cleanup that keeps a retry's files) and S23 (first-run copy, one product name, the version in the footer, a user-first README and `docs/WORKER.md`). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
+**Status**: S26 adds the [owner report](#719-owner-capture-report-s26). This specification tracks behaviour from commit `5d136af` plus the Brush backend, updated for shipment S2 (API integrity + hot path: T2, T3, T6, T7 and the API half of T1), S5 (SPZ delivery, §7.6), S8 (share links and embeds, §7.9), S7 (rename, delete and retention, §7.10), S10 (video input, §7.11), S11 (fast preview, §7.12), S12 (progressive LOD, §7.13), S13 (retries reuse the alignment, §7.14), S14 (overlap gaps and EXIF, §8), S15 (owner metrics and the share rate-limit binding, §2 and §7.9), S16 (View in VR, §7.15), S18a (API hardening: photo and PLY checks, quotas and request bodies, share CSP, §7.2, §7.3, §7.9 and §7.16), S18b (GPU worker hardening: transport, cleanup and input caps, §3, §4 and §7.11) S19 (legal pages, gateway paths and takedown, §7.9; third-party notices, §8.1; location removal, §8.4), S21 (share page title, link previews, footer and error pages, §7.9) S20 (operator status, cron heartbeat and production smoke checks, §7.17) S22 (signed-out sessions and download names, §2) S22b (viewer teardown during a load, and hand cleanup that keeps a retry's files) and S23 (first-run copy, one product name, the version in the footer, a user-first README and `docs/WORKER.md`). §5 lists known defects; §6 lists the target changes; §7 describes storage and concurrency as implemented.
 **Related**: PRD R1.5, R2–R3, R3.6, R3.7, ADR-0001, ADR-0003, ADR-0005, ADR-0007, ADR-0008, ADR-0009
 
 ## 1. Capture states
@@ -20,7 +20,7 @@ queued ──claim { preview: true }──▶ previewing ──▶ aligning ─�
 | State | Entered when | Left when |
 |---|---|---|
 | `uploading` | `POST /api/captures` creates manifest | All images uploaded and owner submits |
-| `queued` | Owner submits (from `uploading` or `failed`) | A worker claims it (oldest `created_at` first) |
+| `queued` | Owner submits (from `uploading` or `failed`) | A worker claims it in owner turn order, then by submission time (§7.18) |
 | `previewing` (S11) | Worker claim with `{ "preview": true }` (§7.12) | `PATCH status` to `aligning`, `failed`, or lease expiry |
 | `aligning` / `training` / `exporting` | Worker claim (without a preview) / `PATCH status` (forward by exactly one step, or same step as heartbeat). S13: a retry that reuses a saved alignment still enters `aligning` and leaves it the same way (§7.14) | Next stage, `failed`, or lease expiry |
 | `ready` | Worker `PUT result` while `exporting` with a valid lease; the same conditional UPDATE sets `result_key` and, if the attempt stored an SPZ, `spz_bytes` | Terminal |
@@ -60,6 +60,7 @@ S22: without an identity the API answers 401 JSON. The sign-in gateway in front 
 | GET | `/api/captures/:id/video[?download]` | S10: the stored video, for its owner only. 404 once it has been deleted (§7.11) |
 | GET | `/api/captures/:id/scene?v=<ready_at>` | What the viewer loads when `ready`: the SPZ if the attempt published one, otherwise the PLY. `X-Splat-Format: spz\|ply`. S18a: always `private, no-cache` with the object's ETag; a matching `If-None-Match` gets a bodiless 304 after the owner check (§7.6). `v` only keeps each result's URL distinct. S12: `&lod=0` serves the coarse LOD published with the scene instead (SPZ, same caching), 404 when the attempt sent none; any other `lod` is 400 (§7.13) |
 | GET | `/api/captures/:id/result.ply[?download]` | The PLY archive (full precision) when `ready`, read from `result_key`; `?download` adds `Content-Disposition: attachment`, named after the capture (S22) |
+| GET | `/api/captures/:id/report.json` | Owner-only current-attempt JSON attachment for ready or failed captures (§7.19). Other visible states return 409. |
 | GET | `/api/captures/:id/preview?v=` | S11: the attempt's fast preview (SPZ, `X-Splat-Format: spz`) while the capture is `previewing`…`exporting` and the worker stored one; otherwise 404. Always `private, no-store`. `preview_bytes` on the capture says whether it exists (§7.12) |
 | PATCH | `/api/captures/:id` | (S7) Rename: `{ name }`, trimmed, 1–80 characters (the create rule, `validateName`), else 400 → `{ capture }`. Any state but `deleting`; `updated_at` is not changed (it is the lease clock) |
 | DELETE | `/api/captures/:id` | (S7) Delete the capture, its photos and its results (§7.10). 409 while `aligning`/`training`/`exporting` hold a live lease; 200 `{ deleted: true }` once every object is gone (the hidden tombstone row stays until the grace window ends); 202 `{ deleted: true, pending: true }` when the cron finishes a large capture (it is already hidden) |
@@ -711,6 +712,23 @@ Migration `0009_owner_dispatch` adds `owner_dispatch(owner PRIMARY KEY, last_tur
 The guarded claim UPDATE and an upsert assigning the selected owner `MAX(last_turn)+1` execute in one D1 batch transaction. The upsert selects only the newly leased row; an empty queue records no turn. Concurrent claims see committed turns, so one owner's backlog cannot monopolize starts. Retries use their new submission time. Wall-clock ties do not collapse turn order. Final tombstone removal deletes the scheduling record in the same transaction only if that owner's last capture is being removed; deletion of one of several captures retains it. A returning owner with no retained captures starts as new.
 
 Validation: `tests/scheduling.test.mjs` checks unequal backlogs, submission order and legacy timestamps, concurrent unique claims, rollback after a scheduling write failure, empty claims and cleanup after the final tombstone. This is fairness by number of starts only; it is not a security isolation mechanism.
+
+### 7.19 Owner capture report (S26)
+
+`GET /api/captures/:id/report.json` reads one owner-authorized capture after the usual stale-lease check. No stored report or extra query is needed. An unauthenticated request receives 401. Another owner, a missing capture or a deleting capture receives 404. A visible nonterminal capture returns 409. Other methods return 405 for a visible capture. A share link grants no access.
+
+A successful response is an `application/json` attachment named `capture-<id>-report.json` with `Cache-Control: private, no-store`. This is the complete v1 allowlist. A consumer should ignore new artifact names it does not use.
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `scope` | Integer `1` and literal `current_attempt`. Re-submission replaces the measurements. |
+| `capture_id`, `source_kind`, `status` | Capture identifier, `photos` or `video`, and `ready` or `failed`. |
+| `declared_photo_count`, `extracted_frame_count` | Count from the photo manifest, null for video. Extracted frame count is null when unrecorded. |
+| `alignment_ratio` | Worker-reported fraction in [0, 1] or null. A zero is a measurement. A fraction alone cannot determine which frames registered. |
+| `timestamps_ms` | Keys `queued`, `previewing`, `aligning`, `training`, `exporting`, `ready`, `failed`. Each is the stage entry time in Unix epoch milliseconds or null. No substitution from creation or last-update time. |
+| `artifacts` | Empty object on failure. Ready reports list `ply` at `/api/captures/:id/result.ply?download` even for legacy PLYs. Published `spz` and `lod_spz` use `/scene` and `/scene?lod=0` under the same capture. Each entry contains `bytes` (null if unrecorded) and a same-origin `path` requiring owner sign-in. |
+
+Only published results qualify. Exclude original inputs, capture and file names, identities, free-text errors, storage keys, machine paths, checkpoint data, preview files, leases and share tokens. The Studio warns the owner to save the report before a retry and checks the capture, status and submission time again before saving. Deletion stops subsequent downloads. It cannot recall a local copy.
 
 ## 8. Client-side preparation (S6, S9, S14, S19; R1.3, R1.4, R1.6)
 

@@ -1,6 +1,6 @@
 # Spatial Camera launch runbook
 
-This runbook covers the 0.4.0 candidate, sandbox acceptance and the transition to a lab pilot or public site. The release reviewer, site operator and pilot lead can be the same person.
+This runbook covers sandbox releases from 0.4.0 onward and the transition to a lab pilot or public site. The release reviewer, site operator and pilot lead can be the same person.
 
 | Decision | Required evidence |
 | --- | --- |

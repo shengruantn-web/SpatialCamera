@@ -20,3 +20,12 @@
 .stats-definitions dl{margin-top:6px}
 .stats-definitions dt{font-weight:550;margin-top:6px}
 .stats-definitions dd{margin:0}
+
+/* Owner-only measurements for the selected attempt. */
+.capture-report { margin: 18px 0; }
+.capture-report dl { display: flex; gap: 1rem; margin: 0 0 14px; }
+.capture-report dl > div { flex: 1; }
+.capture-report dt, .capture-report p:not(.notice) { color: var(--muted); font-size: .75rem; line-height: 1.5; }
+.capture-report dd { margin: 3px 0 0; font-size: 1rem; font-weight: 550; font-variant-numeric: tabular-nums; }
+.capture-report .secondary-button { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; font-size: .8125rem; }
+.capture-report p:not(.notice) { margin-top: 7px; }

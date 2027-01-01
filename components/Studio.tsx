@@ -13,6 +13,7 @@ import { useDropGuard } from "./useDropGuard"; // S6 capture prep
 import SharePanel from "./SharePanel"; // S8 share links
 import CameraEntry from "./CameraEntry"; // S9 phone camera
 import { VideoPanel } from "./VideoUpload"; // S10 video captures
+import CaptureReport from "./CaptureReport";
 import CaptureStats from "./CaptureStats"; // S15 capture metrics
 import { withoutLocation } from "../lib/capture-prep/location"; // S19 privacy
 import SiteFooter from "./SiteFooter"; // S19 legal pages
@@ -342,6 +343,9 @@ export default function Studio() {
               return <li key={stage} className={i < current ? "complete" : i === current ? "current" : ""}><span>{i < current || active.status === "ready" ? <Check size={12} /> : i + 1}</span><div>{statusLabels[stage]}{stage === "queued" && current === 0 && <small>{processor ? "Your capture is in the queue. The processor takes turns between accounts with captures waiting." : "Saved and waiting. No processor is connected right now. Processing starts on its own when this site’s operator connects one. You can close this page."}</small>}</div></li>;
             })}</ol>}
             {error && <div className="notice error" role="alert">{error}</div>}
+            {(active.status === "ready" || active.status === "failed") && <CaptureReport key={active.id} capture={active} onSignedOut={() => {
+              setServerError("You’re signed out. Sign in to see your captures."); setSignedOut(true);
+            }} />}
             {active.status === "failed" && <button className="primary" onClick={retry}><RotateCcw size={16} /> Retry reconstruction</button>}
             {active.status === "ready" && <a className="primary" href={`/api/captures/${active.id}/result.ply?download`}><Download size={16} /> Download PLY{active.result_bytes ? ` · ${formatBytes(active.result_bytes)}` : ""}</a>}
             {active.status === "ready" && <p className="privacy-note">PLY is the full-detail file, which other splat viewers and editors can open.{active.spz_bytes ? ` This page shows a ${formatBytes(active.spz_bytes)} compressed copy (SPZ) that loads faster.` : ""}</p>}

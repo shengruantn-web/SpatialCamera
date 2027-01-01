@@ -1474,3 +1474,94 @@ test('S18a (F2): an owner may keep at most 20 GB', async () => {
   assert.equal((await request('captures', 'POST', manifest(), as(who))).status, 201);
   await db.prepare("UPDATE captures SET status='failed' WHERE owner=? AND status='uploading'").bind(who).run();
 });
+
+// S26. Check the whole allowlist, including every link, against real publication and actual downloads.
+test('capture report is a private current-attempt snapshot of the published files', async () => {
+  const { job } = await queuedAndClaimed();
+  const base = `captures/${job.id}`, path = `${base}/report.json`;
+  assert.equal((await request(path)).status, 409);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'training', metrics: { alignment_ratio: 0.875 } }, job.lease)).status, 200);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', { status: 'exporting' }, job.lease)).status, 200);
+  const ply = splat(24), spz = spzFixture(24), lod = spzFixture(9, { shDegree: 0 });
+  assert.equal((await worker(`${job.id}/result.spz`, 'PUT', spz, job.lease)).status, 200);
+  assert.equal((await worker(`${job.id}/result.lod.spz`, 'PUT', lod, job.lease)).status, 200);
+  assert.equal((await request(path)).status, 409);
+  assert.equal((await worker(`${job.id}/result`, 'PUT', ply, job.lease)).status, 200);
+  const { capture } = await (await request(base)).json();
+  const response = await request(path);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^application\/json/);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.match(response.headers.get('content-disposition'), new RegExp(`^attachment; filename="capture-${job.id}-report\\.json"$`));
+  const report = await response.json();
+  assert.deepEqual(report, {
+    schema_version: 1, scope: 'current_attempt', capture_id: job.id, source_kind: 'photos', status: 'ready',
+    declared_photo_count: 12, extracted_frame_count: null, alignment_ratio: 0.875,
+    timestamps_ms: { queued: capture.queued_at, previewing: null, aligning: capture.aligning_at,
+      training: capture.training_at, exporting: capture.exporting_at, ready: capture.ready_at, failed: null },
+    artifacts: {
+      ply: { bytes: ply.length, path: `/api/${base}/result.ply?download` },
+      spz: { bytes: spz.length, path: `/api/${base}/scene` },
+      lod_spz: { bytes: lod.length, path: `/api/${base}/scene?lod=0` },
+    },
+  });
+  for (const [kind, bytes] of Object.entries({ ply, spz, lod_spz: lod })) {
+    const download = report.artifacts[kind].path.slice('/api/'.length);
+    assert.deepEqual(Buffer.from(await (await request(download)).arrayBuffer()), bytes);
+    assert.equal((await mf.dispatchFetch(`http://localhost/api/${download}`)).status, 401);
+  }
+  assert.equal((await mf.dispatchFetch(`http://localhost/api/${path}`)).status, 401);
+  assert.equal((await request(path, 'GET', null, { 'oai-authenticated-user-email': 'other@example.invalid' })).status, 404);
+  assert.equal((await request(path, 'POST', {})).status, 405);
+  assert.equal((await request(`${path}/extra`)).status, 404);
+  assert.equal((await request(base, 'DELETE')).status, 200);
+  assert.equal((await request(path)).status, 404);
+});
+
+test('failed report excludes free text and unpublished files, then retry replaces all measurements', async () => {
+  const { job } = await queuedAndClaimed();
+  const path = `captures/${job.id}/report.json`;
+  await toExporting(job);
+  assert.equal((await worker(`${job.id}/result.spz`, 'PUT', spzFixture(), job.lease)).status, 200);
+  assert.equal((await worker(`${job.id}/status`, 'PATCH', {
+    status: 'failed', error: `/private/frames/frame-0.png ${owner} ${job.lease}`, metrics: { alignment_ratio: 0 },
+  }, job.lease)).status, 200);
+  const failed = await (await request(path)).json();
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.alignment_ratio, 0);
+  assert.deepEqual(failed.artifacts, {});
+  assert.ok(failed.timestamps_ms.failed > 0);
+  for (const secret of [owner, job.lease, 'private', 'frame-0', 'Integration fixture', 'error', 'checkpoint']) {
+    assert.ok(!JSON.stringify(failed).includes(secret), secret);
+  }
+  assert.equal((await request(`captures/${job.id}/submit`, 'POST')).status, 200);
+  assert.equal((await request(path)).status, 409);
+  const next = await claim(job.id);
+  const db = await mf.getD1Database('DB');
+  await db.prepare('UPDATE captures SET updated_at=? WHERE id=?').bind(Date.now() - 11 * 60_000, next.id).run();
+  const expired = await (await request(path)).json();
+  assert.equal(expired.status, 'failed');
+  assert.ok(expired.timestamps_ms.queued >= failed.timestamps_ms.failed);
+  assert.equal(expired.timestamps_ms.training, null);
+  assert.equal(expired.timestamps_ms.exporting, null);
+  assert.equal(expired.alignment_ratio, null);
+  assert.deepEqual(expired.artifacts, {});
+});
+
+test('capture report preserves unknown legacy times and distinguishes videos from photo manifests', async () => {
+  const db = await mf.getD1Database('DB'), bucket = await mf.getR2Bucket('BUCKET');
+  for (const [source, count] of [['video', 0], ['photos', 14]]) {
+    const id = `report-legacy-${source}`, ply = splat(12);
+    await db.prepare("INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,source_kind,result_bytes,checkpoint_version) VALUES (?,?,?,'ready',1,2,?,?,?,?)")
+      .bind(id, owner, 'Should be omitted', count, source, ply.length, 'hidden-version').run();
+    await bucket.put(`${id}/result.ply`, ply);
+    const report = await (await request(`captures/${id}/report.json`)).json();
+    assert.deepEqual(report, {
+      schema_version: 1, scope: 'current_attempt', capture_id: id, source_kind: source, status: 'ready',
+      declared_photo_count: count || null, extracted_frame_count: null, alignment_ratio: null,
+      timestamps_ms: { queued: null, previewing: null, aligning: null, training: null, exporting: null, ready: null, failed: null },
+      artifacts: { ply: { bytes: ply.length, path: `/api/captures/${id}/result.ply?download` } },
+    });
+    assert.deepEqual(Buffer.from(await (await request(`captures/${id}/result.ply?download`)).arrayBuffer()), ply);
+  }
+});
