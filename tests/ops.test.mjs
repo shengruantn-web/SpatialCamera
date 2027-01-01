@@ -235,6 +235,7 @@ test('smoke:prod sends the gateway headers only with the status request, and nam
 });
 
 test('the smoke:prod command exits 0, 1 or 2 and never prints the token or the gateway headers', async () => {
+  await runCron(site);
   const gateway = await startGateway(site, { serviceHeader: ['x-service-credential', 'service-secret-value'] });
   const run = async (args, env) => {
     try {
@@ -256,6 +257,23 @@ test('the smoke:prod command exits 0, 1 or 2 and never prints the token or the g
     assert.equal((await run(['http://example.invalid'], { WORKER_TOKEN: token })).code, 2, 'no token over plain http');
     assert.equal((await run([], { WORKER_TOKEN: token })).code, 2);
     assert.equal((await run([gateway.url], { WORKER_TOKEN: token, SPATIAL_GATEWAY_HEADERS: 'not json' })).code, 2);
+    for (const invalid of ['null', '[]', '{"x-test":1}', '{"authorization":"service-secret-value"}']) {
+      const bad = await run(['--private', gateway.url], { WORKER_TOKEN: token, SPATIAL_GATEWAY_HEADERS: invalid });
+      assert.equal(bad.code, 2);
+      assert.ok(!bad.output.includes('service-secret-value'));
+    }
+    const privateGateway = await startGateway(site, {
+      serviceHeader: ['x-service-credential', 'service-secret-value'],
+      answers: Object.fromEntries(['/', '/api/health', ...ANONYMOUS].map(path => [path, [401, 'text/plain', 'Sign in']])),
+    });
+    try {
+      const privateRun = await run(['--private', privateGateway.url], { WORKER_TOKEN: token, SPATIAL_GATEWAY_HEADERS: headers });
+      assert.equal(privateRun.code, 0, privateRun.output);
+      assert.match(privateRun.output, /Owner-private Sites check/);
+      assert.match(privateRun.output, /All 11 checks passed/);
+      assert.ok(!privateRun.output.includes(token) && !privateRun.output.includes('service-secret-value'));
+      assert.equal((await run([privateGateway.url], { WORKER_TOKEN: token, SPATIAL_GATEWAY_HEADERS: headers })).code, 1);
+    } finally { await privateGateway.close(); }
   } finally { await gateway.close(); }
 });
 

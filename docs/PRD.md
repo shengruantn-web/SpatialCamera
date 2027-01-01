@@ -79,7 +79,7 @@ The same capture flow lets someone keep a place or object as an explorable scene
 | X1 | Owner-scoped auth via hosting gateway | ✅ |
 | X2 | Stage timing and success metrics recorded per capture | ✅ per-stage timestamps and alignment ratio on each capture (S2, S4 follow-ups); owner metrics (`GET /api/metrics`: success rate, median alignment ratio, stage durations, delivered bytes) shown in the library (S15) |
 | X3 | CI runs typecheck, lint, API and browser tests | ✅ CI runs typecheck, lint, the API/client tests, the worker tests and the build (S3), and the Playwright suite against hermetic fixtures in a `browser` job (S16) |
-| X4 | Bound resource use and support deployment, cleanup and incident handling | ✅ S17–S23 added input and storage limits, worker cleanup, owner quotas, cron/worker health, accessibility checks and runbooks. The operator must still verify the gateway and production worker on the actual deployment. [Deployment guide](DEPLOY.md) |
+| X4 | Bound resource use and support deployment, cleanup and incident handling | ✅ S17–S23 added input and storage limits, worker cleanup, owner quotas, cron/worker health, accessibility checks and runbooks. S29 separates owner-private and public gateway checks. An operator can verify processor access without taking a job and must see any missing scheduled heartbeat. [Hosted evidence](plan/runs/2027-01-01-s29.md) [Deployment guide](DEPLOY.md) |
 
 ### J6 Evaluate a capture in a research lab
 

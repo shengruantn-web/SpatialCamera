@@ -2400,6 +2400,12 @@ class TransportSecurityTests(unittest.TestCase):
             with self.subTest(url=url):
                 worker.Worker(url, "t" * 32, 7000)
 
+    def test_site_urls_reject_credentials_query_strings_and_fragments_without_echoing_them(self):
+        for url in ("https://private@site.invalid", "https://site.invalid/?key=private", "https://site.invalid/#private"):
+            with self.subTest(url=url), self.assertRaises(ValueError) as raised:
+                worker.Worker(url, "t" * 32, 7000)
+            self.assertNotIn("private", str(raised.exception))
+
     def test_the_cli_refuses_an_http_url_before_any_request(self):
         with mock.patch.object(sys, "argv", [worker.__file__, "--url", "http://spatial.example", "--once"]), \
                 mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32}), \
@@ -2427,6 +2433,7 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def respond(self):
+        self.server.user_agents.append(self.headers.get_all("User-Agent"))
         self.server.seen.append((self.command, self.path, self.headers.get("Authorization"),
                                  self.headers.get("X-Gateway-Service"), self.headers.get("X-Job-Lease")))
         code, content_type, body = self.server.answer
@@ -2452,8 +2459,26 @@ class ConnectionCheckTests(unittest.TestCase):
     def site(self, code, content_type, body):
         server = self.start(SiteHandler)
         server.seen = []
+        server.user_agents = []
         server.answer = (code, content_type, body if isinstance(body, bytes) else json.dumps(body).encode())
         return server
+
+    def test_processor_identifies_itself_on_api_calls_and_streamed_downloads(self):
+        site = self.site(200, "application/json", STATUS)
+        url = f"http://127.0.0.1:{site.server_port}"
+        with mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}):
+            client = worker.Worker(url, self.TOKEN, 7000)
+        self.assertEqual(client.request("status"), STATUS)
+        with tempfile.TemporaryDirectory() as folder:
+            client.download("job/video", Path(folder) / "movie", "lease")
+        self.assertEqual(site.user_agents, [["SpatialCamera-Worker"], ["SpatialCamera-Worker"]])
+
+    def test_operator_can_supply_a_single_explicit_agent(self):
+        site = self.site(200, "application/json", STATUS)
+        with mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": json.dumps({"User-Agent": "TestLab/3"})}):
+            client = worker.Worker(f"http://127.0.0.1:{site.server_port}", self.TOKEN, 7000)
+        self.assertEqual(client.request("status"), STATUS)
+        self.assertEqual(site.user_agents, [["TestLab/3"]])
 
     def run_cli(self, port, *flags):
         environment = {"WORKER_TOKEN": self.TOKEN,
@@ -2485,6 +2510,34 @@ class ConnectionCheckTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(stdout[stdout.index("{"):]), STATUS)
         self.assertEqual([method for method, *_ in site.seen], ["GET"])
+
+    def test_status_prints_only_validated_counts_and_ages(self):
+        counts = {**STATUS["captures"], "extra": self.GATEWAY_SECRET}
+        body = {**STATUS, "captures": counts, "extra": self.TOKEN, "worker_seen_age_s": None, "cron_run_age_s": None}
+        site = self.site(200, "application/json", body)
+        code, stdout, _ = self.run_cli(site.server_port, "--status")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout[stdout.index("{"):]), {**STATUS, "worker_seen_age_s": None, "cron_run_age_s": None})
+
+    def test_bad_status_is_never_reported_as_connected(self):
+        for change in ({"captures": {}}, {"captures": {"queued": 0}},
+                       {"captures": {**STATUS["captures"], "queued": self.GATEWAY_SECRET}},
+                       {"captures": {**STATUS["captures"], "uploading": True}},
+                       {"gc_gave_up": -1}, {"stuck_deletions": False}, {"failed_last_24h": 1.5},
+                       {"cron_run_age_s": "0"}, {"worker_seen_age_s": self.TOKEN}, {"oldest_queued_age_s": -1}):
+            with self.subTest(field=next(iter(change))):
+                site = self.site(200, "application/json", {**STATUS, **change})
+                code, stdout, stderr = self.run_cli(site.server_port, "--status")
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("JSON that is not the status", stderr)
+
+    def test_unknown_gateway_errors_are_never_printed_or_mistaken_for_a_token_mismatch(self):
+        for code in (401, 403, 404, 503):
+            site = self.site(code, "application/json", {"error": self.GATEWAY_SECRET + self.TOKEN})
+            result, stdout, stderr = self.run_cli(site.server_port, "--check")
+            self.assertEqual((result, stdout), (1, ""))
+            self.assertNotIn("WORKER_TOKEN does not match", stderr)
+            self.assertIn("gateway", stderr)
 
     def test_each_failure_exits_1_and_names_its_cause(self):
         cases = [

@@ -11,6 +11,14 @@ This runbook takes a merged `main` to a verified live site. Each step says who d
 
 **SQL in this file.** Run it with `npx wrangler d1 execute "$D1_NAME" --remote --command "<SQL>"`, or in the host's database console. `$D1_NAME` is the production database's name (step 2). Every query here reads only, except where a step says it writes.
 
+## First private rollout (2027-01-01)
+
+[The rollout record](plan/runs/2027-01-01-s29.md) covers the owner-private upgrade and its limits. The configured project matched the live origin. The Sites DB and BUCKET bindings were available. The provider's physical D1 name and Time Travel API were unavailable to this operator. Verify a private recovery copy before any migration. Keep that copy outside version control.
+
+The operator fast-forwarded the private source checkout to the merged revision, built it and published the verified archive through Sites. Pushing to GitHub alone did not deploy this project. On macOS, set `COPYFILE_DISABLE=1` for packaging and reject AppleDouble entries such as `._*.sql`. Compare every SQL file with the checkout before publishing. The Sites version's source commit and deployment ID identify the live revision. Verify the live schema through the DB binding when the migration journal is hidden.
+
+Store `WORKER_TOKEN` as a secret in the Sites environment for the next deployment. Keep the gateway's service authorization separate and scoped to the exact site. The private endpoint accepted the Python processor with its own product identifier. A successful status probe takes no job and leaves the processor indicator unchanged. The scheduled heartbeat remained absent past the ten-minute window. Verify the trigger separately before relying on cleanup.
+
 ## Lab isolation and scheduling (S24)
 
 For an invited lab pilot, provision a separate Sites deployment, D1 database, R2 bucket, gateway allowlist and `WORKER_TOKEN` for that lab. All reconstruction machines belong to its trusted operator. The token can claim any account's job in that deployment; it is not an end-user or tenant-scoped credential. Do not connect an untrusted customer's GPU to a shared deployment. See [ADR-0011](adr/0011-single-operator-lab-deployments.md).
@@ -22,7 +30,7 @@ Migration `0009_owner_dispatch` creates the owner scheduling table without a bac
 1. If the release adds a migration, record a D1 bookmark (step 4). If its CHANGELOG says to drain the queue, drain it (step 3).
 2. Merge to `main` and trigger the Sites deploy (step 5).
 3. Confirm the migrations ran (step 6).
-4. Run `npm run smoke:prod` (step 12). A deploy is not done until every line passes.
+4. Run the appropriate profile in step 12. Use `smoke:private` for an owner-private Sites sandbox and `smoke:prod` for the public sharing configuration. Record every failure. A successful deployment can still have open operational checks.
 
 The first deploy also needs steps 7 to 11 once.
 
@@ -203,6 +211,10 @@ The command exits 0 on success and 1 on any failure. It never prints the token o
 
 ### 12. Run the smoke check (operator, last step of every deploy)
 
+**Owner-private Sites.** Use the same environment variables as below and run `npm run smoke:private -- https://your-site`. The signed-out home page, unknown share, legal pages, notices, favicon and forged-identity health request must return 401. With just the service headers the processor endpoint must return the app's 401 JSON. Adding its own token must return valid queue counts and ages. A recent scheduled heartbeat, zero stuck deletions and zero abandoned cleanup attempts are required. A generic 403 or redirect is inconclusive. Check sign-in separately in the owner browser at `/api/health`, where storage must be true and processor must be a boolean. Keep the site private throughout this test.
+
+**Public sharing configuration.** Run all the checks below before public launch. A private pass does not establish anonymous share access or two-account isolation.
+
 From a checkout of the deployed commit, on any machine with Node:
 
 ```sh
@@ -220,7 +232,7 @@ npm run smoke:prod -- https://your-site
 | `/privacy`, `/terms`, `/third-party-notices.txt`, `/favicon.svg` `answers without sign-in` | 200 with the expected content type and what only the app's file holds: the page's heading, the notices' first line, an SVG | That path is not anonymous (step 8). `not the app's file`: the gateway answered with its own page, often its sign-in page |
 | `a /_next/static/ asset the privacy page loads answers without sign-in` | 200 with a JavaScript or CSS content type | `/_next/static/*` is not anonymous, so shared scenes and legal pages load without scripts or styles |
 | `GET /api/worker/status with WORKER_TOKEN returns JSON (gateway service access)` | 200 with the status | The detail says whether the token, the gateway or the build is at fault, as in step 10 |
-| `the cron ran in the last 10 minutes` | `cron_run_age_s` is at most 600 | `no cron run recorded`: the host does not run the Cron Trigger (step 9). `last run N s ago`: it stopped |
+| `the cron ran in the last 10 minutes` | `cron_run_age_s` is at most 600 | No heartbeat or a stale one requires checking the trigger and Worker logs in step 9 |
 
 Then check by hand, signed in:
 

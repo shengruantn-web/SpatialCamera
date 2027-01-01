@@ -65,6 +65,10 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(
     _RefuseRedirects,
     urllib.request.ProxyHandler({scheme: url for scheme, url in urllib.request.getproxies().items() if scheme == "https"}))
+# Identify the processor on both API calls and streamed downloads. The private gateway
+# rejected urllib's generic default before the request reached the Worker. A configured
+# User-Agent in SPATIAL_GATEWAY_HEADERS still takes precedence.
+OPENER.addheaders = [("User-Agent", "SpatialCamera-Worker")]
 
 
 def urlopen(request, timeout):
@@ -83,6 +87,8 @@ def validate_base_url(url):
         return "--url is not a valid URL."
     if parts.scheme not in ("http", "https") or not host:
         return "--url must be an https:// URL, such as https://your-deployed-site."
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        return "--url must omit credentials, query parameters and fragments."
     if parts.scheme == "https":
         return None
     try:
@@ -1071,38 +1077,61 @@ class Worker:
                 time.sleep(15)
 
 
+def _safe_status(data):
+    """Project the status contract before printing anything supplied by the server."""
+    states = ("uploading", "queued", "previewing", "aligning", "training", "exporting", "ready", "failed", "deleting")
+    counts = ("stuck_deletions", "failed_last_24h", "gc_gave_up")
+    ages = ("oldest_queued_age_s", "worker_seen_age_s", "cron_run_age_s")
+    if not isinstance(data, dict) or not isinstance(data.get("captures"), dict):
+        return None
+
+    def count(value):
+        return type(value) is int and 0 <= value <= 2**53 - 1
+
+    if not all(count(data["captures"].get(key)) for key in states):
+        return None
+    if not all(count(data.get(key)) for key in counts):
+        return None
+    if not all(key in data and (data[key] is None or count(data[key])) for key in ages):
+        return None
+    return {"captures": {key: data["captures"][key] for key in states},
+            **{key: data[key] for key in counts + ages}}
+
+
 def check_connection(worker, show_status=False):
     """S20 (spec §7.17): one GET of /api/worker/status proves the URL, WORKER_TOKEN and the gateway's service
     access from this machine. It takes no lease, claims nothing and records no heartbeat. Returns the exit code."""
     where = f"{worker.base_url}/api/worker/status"
     try:
-        status = worker.request("status")
+        status = _safe_status(worker.request("status"))
     except urllib.error.HTTPError as exc:
         try:
-            error = json.loads(exc.read()).get("error")
+            error = json.loads(exc.read(4096)).get("error")
         except Exception:
             error = None
         finally:
             exc.close()
-        if not error:
+        if exc.code == 401 and error == "Unauthorized worker.":
+            hint = "Unauthorized worker. WORKER_TOKEN does not match the site's."
+        elif exc.code == 404 and error == "Not found.":
+            hint = "Not found. The site runs a web app older than this worker; deploy the current one."
+        elif exc.code == 503 and error == "GPU worker authentication is not configured.":
+            hint = "GPU worker authentication is not configured."
+        else:
             hint = ("not the app's answer, so the hosting gateway or another server sent it. Grant this machine service "
                     "access to /api/worker/* (with SPATIAL_GATEWAY_HEADERS if the gateway wants headers) and check --url.")
-        elif exc.code == 401:
-            hint = f"{error} WORKER_TOKEN does not match the site's."
-        elif exc.code == 404:
-            hint = f"{error} The site runs a web app older than this worker; deploy the current one."
-        else:
-            hint = error
         print(f"Check failed: HTTP {exc.code} from {where}: {hint}", file=sys.stderr, flush=True)
         return 1
-    except (RuntimeError, OSError, http.client.HTTPException) as exc:
-        print(f"Check failed: {where}: {exc}", file=sys.stderr, flush=True)
+    except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+        hint = ("The worker endpoint returned a non-JSON response. Check hosting gateway authentication."
+                if isinstance(exc, RuntimeError) else "Request failed. Check the URL, connection and gateway headers.")
+        print(f"Check failed: {where}: {hint}", file=sys.stderr, flush=True)
         return 1
-    if not isinstance(status, dict) or not isinstance(status.get("captures"), dict):
+    if status is None:
         print(f"Check failed: {where} answered JSON that is not the status. Deploy the current web app.", file=sys.stderr, flush=True)
         return 1
     print(f"OK: {worker.base_url} accepts this WORKER_TOKEN through the gateway; "
-          f"{status['captures'].get('queued', 0)} captures queued.", flush=True)
+          f"{status['captures']['queued']} captures queued.", flush=True)
     if show_status:
         print(json.dumps(status, indent=2, sort_keys=True), flush=True)
     return 0
