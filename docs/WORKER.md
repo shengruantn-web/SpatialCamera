@@ -27,8 +27,31 @@ Speed, measured on an idle M1 Pro with 16 GB: 64 photos took about 6 minutes to 
 
 1. **The site address**, starting with `https://`.
 2. **The worker token.** A random secret of at least 32 characters, the same value as the site's `WORKER_TOKEN`. Treat it like a password: with it, anyone can take captures from the queue and download their photos.
-3. **Gateway headers, if the site needs them.** Some sign-in gateways need extra headers from machines. The operator gives you a JSON value for `SPATIAL_GATEWAY_HEADERS`. Most sites need none.
+3. **Gateway headers, if the site needs them.** Some sign-in gateways need extra headers from machines. The operator supplies a JSON object of service headers for the exact site. Most sites need none. For a gated site, follow [Save service headers](#save-service-headers).
 4. **The code**, at the same version as the site. The operator tells you which commit or release to use. The site's footer shows its version, such as `Spatial Camera v0.3.0`.
+
+### Save service headers
+
+Skip this step if the site needs no service headers. Keep the JSON separate from the worker token. The account running the processor must own the file. Create it once in a private folder outside the checkout.
+
+```sh
+(
+  umask 077
+  set -C
+  mkdir -p "$HOME/.spatial-camera" &&
+  python3 -c 'import getpass, sys
+value = getpass.getpass("Paste the one-line gateway JSON and press Return (hidden) ")
+if not value:
+    sys.exit("Missing gateway JSON")
+print(value)' > "$HOME/.spatial-camera/gateway.json"
+)
+```
+
+The command refuses to overwrite an existing file. Use a separate file per site. Check the file permissions with `ls -l "$HOME/.spatial-camera/gateway.json"`. Use mode 0600 or 0400. Paste a single JSON object of header names and printable ASCII values. The file must be UTF-8, at most 16 KiB, and a regular file. Symbolic links are refused.
+
+Add `--gateway-headers-file "$HOME/.spatial-camera/gateway.json"` to every worker command below, including `--check` and `--status`. An existing `SPATIAL_GATEWAY_HEADERS` environment value still works on its own. Use `unset SPATIAL_GATEWAY_HEADERS` before switching to the file. Restart the processor after rotating credentials.
+
+The worker rejects duplicate field names and reserved fields such as `Authorization`, `Host`, identity headers and lease headers. It leaves the token and service headers out of the environment of its reconstruction tools. The operator still controls the machine and can read the input media.
 
 ## Mac (Apple Silicon)
 
@@ -57,12 +80,11 @@ Every command after this one runs in `~/spatial-camera`.
 
 ```sh
 read -rs WORKER_TOKEN          # paste the token and press Return; nothing is shown
-printf 'WORKER_TOKEN="%s"\n' "$WORKER_TOKEN" > .dev.vars
-chmod 600 .dev.vars
+(umask 077 && set -C && printf 'WORKER_TOKEN="%s"\n' "$WORKER_TOKEN" > .dev.vars)
 unset WORKER_TOKEN
 ```
 
-The worker reads the token from `.dev.vars`. Git ignores this file. Save the token before step 4: when `.dev.vars` has no token, setup writes a random one, which no hosted site accepts.
+The command creates a new private `.dev.vars` file. Git ignores it. If it already exists, preserve its other entries, run `chmod 600 .dev.vars` and update `WORKER_TOKEN` in a private editor. Without this token, setup writes a random one for local development.
 
 *Worked when* `ls -l .dev.vars` starts with `-rw-------`. Step 5 checks the token itself.
 
@@ -82,7 +104,7 @@ Setup creates `.local/venv` with pycolmap, Pillow and numpy, then downloads Brus
 .local/venv/bin/python gpu-worker/worker.py --backend brush --env-file .dev.vars --url https://your-site --check
 ```
 
-If the operator gave you gateway headers, run `export SPATIAL_GATEWAY_HEADERS='<the JSON value>'` first.
+For a gated site, include the [service headers file](#save-service-headers). The worker uses Python’s normal TLS settings. On macOS, when Python has no default CA file or directory and you have set neither `SSL_CERT_FILE` nor `SSL_CERT_DIR`, the worker can use `/etc/ssl/cert.pem`. It still verifies certificates and hostnames. Setup downloads use Python’s own settings.
 
 *Worked when* it prints `OK: https://your-site accepts this WORKER_TOKEN through the gateway; N captures queued.` Any other answer is explained in [DEPLOY.md, step 10](DEPLOY.md#10-prove-the-connection-gpu-operator).
 
@@ -137,7 +159,12 @@ A LaunchAgent starts the worker when you log in and restarts it if it stops. Fin
 </plist>
 ```
 
-`PATH` includes `/opt/homebrew/bin` so the worker finds FFmpeg. If the site needs gateway headers, add `<key>SPATIAL_GATEWAY_HEADERS</key>` and `<string>` with the JSON value inside `EnvironmentVariables`, then run `chmod 600` on the file.
+`PATH` includes `/opt/homebrew/bin` so the worker finds FFmpeg. For a gated site, include these two arguments inside the `ProgramArguments` array, with your own absolute path. Keep the JSON itself out of the plist.
+
+```xml
+<string>--gateway-headers-file</string>
+<string>/Users/YOU/.spatial-camera/gateway.json</string>
+```
 
 Start it and watch the log:
 
@@ -230,7 +257,7 @@ SuccessExitStatus=129 143
 WantedBy=multi-user.target
 ```
 
-The worker exits with status 143 when systemd stops it, and 129 on a hangup, so `SuccessExitStatus` keeps a normal stop from counting as a failure. If the site needs gateway headers, add `Environment='SPATIAL_GATEWAY_HEADERS=<the JSON value>'` under `[Service]`. This line has not been tested; after starting the service, `systemctl show -p Environment spatial-camera-worker` shows the value systemd passes on. Every user on the computer can read the unit file, so do this only on a computer you control.
+The worker exits with status 143 when systemd stops it, and 129 on a hangup, so `SuccessExitStatus` keeps a normal stop from counting as a failure. For a gated site, append `--gateway-headers-file /home/you/.spatial-camera/gateway.json` to `ExecStart`. Use an absolute path that the service account owns. Keep secret values out of the unit file. The Linux service setup still needs a test on the target machine.
 
 ```sh
 sudo systemctl daemon-reload
@@ -282,6 +309,7 @@ Update when the operator deploys a new version of the site.
 | --- | --- | --- |
 | `--url` | `SPATIAL_URL`, else `http://localhost:3000` | The site's address. Always set it for a hosted site |
 | `--env-file` | none | Reads `WORKER_TOKEN` from this file when the shell has none |
+| `--gateway-headers-file` | none | Read service credentials from a [private JSON file](#save-service-headers) |
 | `--backend` | `nerfstudio` | `brush` on a Mac |
 | `--check` | | Tests the URL, token and gateway with one request, then exits |
 | `--status` | | Like `--check`, and also prints the queue and cron status |

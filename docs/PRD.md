@@ -83,6 +83,8 @@ The same capture flow lets someone keep a place or object as an explorable scene
 
 An operator whose scheduled cleanup has stopped can [inspect and run one bounded pass](DEPLOY.md#one-operator-pass-when-scheduled-cleanup-is-missing) using a dedicated credential. The owner can rely on the same retention rules. Manual activity must never turn the scheduled health check green (S30, X4).
 
+A trusted operator can check the processor connection using a private gateway file and an independent worker token. Service definitions contain the file path. Reconstruction tools receive neither secret through their environment. The worker reports certificate failures separately from gateway refusals. [S31 verification](plan/runs/2027-01-01-s31.md) · [X4 connection contract](specs/capture-pipeline.md#processor-configuration-s31)
+
 ### J6 Evaluate a capture in a research lab
 
 | ID | Requirement | Evidence or next acceptance test |

@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import struct
@@ -22,6 +23,7 @@ import time
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.request
 
 
 spec = importlib.util.spec_from_file_location("capture_worker", Path(__file__).parents[1] / "worker.py")
@@ -700,6 +702,21 @@ class WorkerTests(unittest.TestCase):
 
 
 class WorkerFollowupTests(unittest.TestCase):
+    PROCESS_ENV = {
+        "WORKER_TOKEN": "t" * 32, "MAINTENANCE_TOKEN": "a" * 64,
+        "SPATIAL_GATEWAY_HEADERS": '{"X-Service":"private-value"}',
+        "PATH": "/test/bin", "SPATIAL_COLMAP_THREADS": "3",
+    }
+
+    def assert_stage_environment(self, spawn):
+        child = spawn.call_args.kwargs["env"]
+        for key, value in self.PROCESS_ENV.items():
+            self.assertEqual(os.environ.get(key), value)
+            if key in ("PATH", "SPATIAL_COLMAP_THREADS"):
+                self.assertEqual(child[key], value)
+            else:
+                self.assertNotIn(key, child)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -754,7 +771,7 @@ class WorkerFollowupTests(unittest.TestCase):
                     mock.patch.object(worker.importlib.util, "find_spec", return_value=object() if available else None) as find, \
                     mock.patch.object(worker.subprocess, "run", probe), \
                     mock.patch.object(sys, "argv", [worker.__file__, "--backend", "brush", "--once", "--recovery-dir", str(self.root)]), \
-                    mock.patch.dict(os.environ, {"WORKER_TOKEN": "t" * 32, "SPATIAL_GATEWAY_HEADERS": "{}"}), \
+                    mock.patch.dict(os.environ, self.PROCESS_ENV, clear=True), \
                     mock.patch.object(worker.signal, "signal"), \
                     mock.patch.object(worker.shutil, "which", return_value="/fake/brush"), \
                     mock.patch.object(worker.urllib.request, "build_opener",
@@ -770,6 +787,7 @@ class WorkerFollowupTests(unittest.TestCase):
                 find.assert_called_once_with("pycolmap")
                 if available:  # the import is probed in a separate interpreter, never in-process
                     self.assertEqual(probe.call_args.args[0], [sys.executable, "-c", "import pycolmap"])
+                    self.assert_stage_environment(probe)
                 else:
                     probe.assert_not_called()
 
@@ -808,6 +826,7 @@ class WorkerFollowupTests(unittest.TestCase):
         training, = [call for call in run.call_args_list if call.args[2] == "training"]
         self.assertEqual(training.args[0][0], os.path.abspath(".local/bin/brush_app"))
 
+    @mock.patch.dict(os.environ, PROCESS_ENV, clear=True)
     def test_run_passes_cwd_to_subprocess(self):
         process = mock.Mock(returncode=0)
         process.poll.return_value = 0
@@ -816,7 +835,9 @@ class WorkerFollowupTests(unittest.TestCase):
             self.client.run(["brush"], self.root / "stage.log", "training", threading.Event(), cwd=self.root)
         self.assertEqual(popen.call_args.kwargs["cwd"], self.root)
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assert_stage_environment(popen)
 
+    @mock.patch.dict(os.environ, PROCESS_ENV, clear=True)
     def test_caffeinate_lasts_through_job_and_is_reaped_on_every_exit(self):
         for error in (None, RuntimeError("stage limit"), RuntimeError("lease lost"), SystemExit(143), KeyboardInterrupt()):
             with self.subTest(error=error):
@@ -835,7 +856,8 @@ class WorkerFollowupTests(unittest.TestCase):
                         self.process(stage)
                 popen.assert_called_once_with(["caffeinate", "-i", "-w", str(os.getpid())],
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                              start_new_session=True)
+                                              start_new_session=True, env=mock.ANY)
+                self.assert_stage_environment(popen)
                 process.terminate.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=5)
                 self.assertFalse((self.root / "job").exists())
@@ -2314,6 +2336,70 @@ class RedirectHandler(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = answer
 
 
+class WorkerHttpsContextTests(unittest.TestCase):
+    def resolve(self, *, platform="darwin", cafile=None, capath=None, environment=None, available=True):
+        paths = ssl.get_default_verify_paths()._replace(cafile=cafile, capath=capath)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with mock.patch.object(sys, "platform", platform), \
+                mock.patch.dict(os.environ, environment or {}, clear=True), \
+                mock.patch.object(ssl, "get_default_verify_paths", return_value=paths), \
+                mock.patch.object(Path, "is_file", return_value=available), \
+                mock.patch.object(ssl, "create_default_context", return_value=context) as create:
+            result = worker._worker_https_context()
+            self.assertEqual(dict(os.environ), environment or {})
+        return result, create
+
+    def test_mac_without_default_roots_uses_verified_system_context(self):
+        context, create = self.resolve()
+        create.assert_called_once_with(cafile="/etc/ssl/cert.pem")
+        self.assertIs(context, create.return_value)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_opener_uses_selected_context_and_survives_unreadable_bundle(self):
+        paths = ssl.get_default_verify_paths()._replace(cafile=None, capath=None)
+        selected = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for failure in (None, OSError("unreadable bundle")):
+            with self.subTest(failure=failure), mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(ssl, "get_default_verify_paths", return_value=paths), \
+                    mock.patch.object(Path, "is_file", return_value=True), \
+                    mock.patch.object(ssl, "create_default_context", return_value=selected, side_effect=failure) as create:
+                handlers = runpy.run_path(worker.__file__)["OPENER"].handlers
+                create.assert_called_once_with(cafile="/etc/ssl/cert.pem")
+                self.assertTrue(any(isinstance(h, urllib.request.HTTPHandler) for h in handlers))
+                https, = [h for h in handlers if isinstance(h, urllib.request.HTTPSHandler)]
+                if failure is None:
+                    self.assertIs(https._context, selected)
+                elif https._context is not None:  # Older Python versions defer default SSL context creation.
+                    self.assertIsNot(https._context, selected)
+                    self.assertEqual(https._context.verify_mode, ssl.CERT_REQUIRED)
+                    self.assertTrue(https._context.check_hostname)
+
+    def test_fallback_respects_platform_defaults_overrides_and_missing_bundle(self):
+        cases = [{"platform": "linux"}, {"cafile": "/default/cert.pem"}, {"capath": "/default/certs"},
+                 {"available": False}]
+        cases.extend({"environment": {name: value}} for name in ("SSL_CERT_FILE", "SSL_CERT_DIR")
+                     for value in ("", "/explicit"))
+        for case in cases:
+            with self.subTest(case=case):
+                context, create = self.resolve(**case)
+                self.assertIsNone(context)
+                create.assert_not_called()
+
+    def test_check_distinguishes_certificate_failures_without_printing_transport_details(self):
+        cert = ssl.SSLCertVerificationError("private-detail")
+        for error, expected in [(cert, True), (urllib.error.URLError(cert), True),
+                                (urllib.error.URLError(OSError("private-detail")), False)]:
+            client = mock.Mock(base_url="https://example.invalid")
+            client.request.side_effect = error
+            with self.subTest(reason=type(error)), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(worker.check_connection(client), 1)
+                self.assertNotIn("private-detail", stdout.getvalue() + stderr.getvalue())
+                self.assertEqual("certificate" in stderr.getvalue().lower(), expected)
+
+
 class TransportSecurityTests(unittest.TestCase):
     """S18b (F10): the worker token never follows a redirect and never crosses the network in clear text."""
 
@@ -2455,6 +2541,72 @@ class ConnectionCheckTests(unittest.TestCase):
     TOKEN = "t" * 32
     GATEWAY_SECRET = "gateway-service-secret"
     start = TransportSecurityTests.start
+
+    def test_private_gateway_file_authenticates_without_exporting_headers(self):
+        site = self.site(200, "application/json", STATUS)
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"WORKER_TOKEN": self.TOKEN}, clear=True):
+            path = Path(root, "gateway.json")
+            path.write_text(json.dumps({"X-Gateway-Service": self.GATEWAY_SECRET}))
+            path.chmod(0o400)
+            argv = [worker.__file__, "--url", f"http://127.0.0.1:{site.server_port}",
+                    "--gateway-headers-file", str(path), "--check"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(worker.signal, "signal"), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                runpy.run_path(worker.__file__, run_name="__main__")
+            self.assertEqual(raised.exception.code, 0)
+            self.assertNotIn("SPATIAL_GATEWAY_HEADERS", os.environ)
+            self.assertNotIn(self.GATEWAY_SECRET, stdout.getvalue() + stderr.getvalue())
+        self.assertEqual(site.seen, [("GET", "/api/worker/status", "Bearer " + self.TOKEN, self.GATEWAY_SECRET, None)])
+
+    def test_gateway_file_rejects_conflicts_unsafe_inputs_and_invalid_headers(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {}, clear=True):
+            path = Path(root, "gateway.json")
+            link = Path(root, "link")
+            link.symlink_to(path)
+            path.write_text(json.dumps({"X-Gateway-Service": self.GATEWAY_SECRET}))
+            path.chmod(0o600)
+            with mock.patch.dict(os.environ, {"SPATIAL_GATEWAY_HEADERS": "{}"}), self.assertRaises(ValueError):
+                worker._gateway_headers(path)
+            with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1), self.assertRaises(ValueError):
+                worker._gateway_headers(path)
+            path.chmod(0o640)
+            for candidate in (path, Path(root), Path(root, "missing")):
+                with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                    worker._gateway_headers(candidate)
+            path.chmod(0o600)
+            with self.assertRaises(ValueError):
+                worker._gateway_headers(link)
+            self.assertEqual(worker._gateway_headers(path)["X-Gateway-Service"], self.GATEWAY_SECRET)
+            for invalid in (b"{}" + b" " * 16384, b"\xff", b'{"Host":"reserved"}', b'{"Key":"a","Key":"b"}'):
+                path.write_bytes(invalid)
+                with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                    worker._gateway_headers(path)
+
+    def test_check_rejects_malformed_gateway_headers_before_http_without_disclosure(self):
+        secret = self.GATEWAY_SECRET
+        cases = [
+            '{"X-Service":"' + secret, json.dumps([secret]), json.dumps({"X-Service": [secret]}),
+            json.dumps({"X-Service": secret + "\r\nInjected: yes"}),
+            json.dumps({"X-Service": secret, "x-service": "duplicate"}),
+        ]
+        cases.extend(json.dumps({name: secret}) for name in
+                     ("Host", "authorization", "X-Job-Lease", "Content-Length", "OAI-Authenticated-User-Email",
+                      "X-Forwarded-User"))
+        for index, raw in enumerate(cases):
+            env = {"WORKER_TOKEN": self.TOKEN, "SPATIAL_GATEWAY_HEADERS": raw}
+            with self.subTest(case=index), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", [worker.__file__, "--check"]), \
+                    mock.patch.object(worker.signal, "signal"), \
+                    mock.patch.object(urllib.request.OpenerDirector, "open") as request, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    runpy.run_path(worker.__file__, run_name="__main__")
+                request.assert_not_called()
+                self.assertEqual(raised.exception.code, 2)
+                for value in (secret, self.TOKEN, "Traceback"):
+                    self.assertNotIn(value, stdout.getvalue() + stderr.getvalue())
 
     def site(self, code, content_type, body):
         server = self.start(SiteHandler)

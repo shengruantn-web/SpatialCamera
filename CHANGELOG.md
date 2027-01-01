@@ -2,6 +2,14 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.8.1 — 2027-01-01 — Processor connection and build fixes (S31)
+
+- A Mac processor whose Python installation lacks a CA file and directory can use the macOS bundle with full certificate checks. Connection errors now distinguish a certificate failure from a gateway refusal.
+- Operators can supply a [private gateway file](docs/WORKER.md#save-service-headers). Remove inline service secrets when switching. Existing environment settings still work by themselves. Duplicate, reserved or malformed headers stop the worker before a request. Processing tools no longer inherit deployment credentials.
+- Ready captures keep the report and share controls separate when Studio updates.
+- Scoped development dependency updates cleared the full npm audit. The [compatibility checks](docs/plan/runs/2027-01-01-s31.md) cover schema generation, TypeScript transforms and WOFF rendering.
+- Run `npm ci` for the site. Restart processors when idle and repeat `--check`. The database, published files, credential values and access policy need no changes. Scheduled cleanup still requires independent verification.
+
 ## 0.8.0 — 2027-01-01 — Operator maintenance (S30)
 
 - When a scheduled run is missing, the trusted operator can [inspect the backlog](docs/DEPLOY.md#one-operator-pass-when-scheduled-cleanup-is-missing) and request one bounded cleanup pass. The optional `MAINTENANCE_TOKEN` is independent of processor access.

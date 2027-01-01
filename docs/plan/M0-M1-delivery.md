@@ -99,6 +99,10 @@ Verify the merged source, package contents, migration results and owner-only aud
 
 When the private deployment has no recent scheduled heartbeat, support a read-only backlog check and one explicit cleanup pass under a separate credential. Reuse deletion grace periods and storage budgets. Test cooldowns, simultaneous requests, partial failures and protection of published and queued inputs. Keep scheduling acceptance separate. [Rehearsal](runs/2027-01-01-s30.md)
 
+## Processor access and release checks (S31)
+
+Verify the installed Mac interpreter as well as the clean test environment. Keep service credentials out of the service definition and processing tools. Reject unsafe configuration before any request. Test the development dependency updates with real transforms, schema generation and compressed font rendering. Check that a ready capture renders its share and report controls once. [Evidence](runs/2027-01-01-s31.md)
+
 ## Outstanding hardware, deployment and public-launch evidence
 
 - CUDA/Nerfstudio validation and the S11 model run: no NVIDIA GPU on this machine. Needs a Linux GPU or RunPod access.
@@ -154,3 +158,4 @@ When the private deployment has no recent scheduled heartbeat, support a read-on
 | 2027-01-01 | S28 | [Offline pilot rehearsal](runs/2027-01-01-s28.md). A ten-scene declaration, complete attempt history, measured costs and paired time feed private text, JSON and printable summaries. A real agreed batch and its commercial outcomes remain open. |
 | 2027-01-01 | S29 | [Private rollout](runs/2027-01-01-s29.md). Main and Sites version 2 match. Processor authentication verified after identifying the client. Scheduled maintenance remains unverified. |
 | 2027-01-01 | S30 | [One-time maintenance](runs/2027-01-01-s30.md). Isolated storage tests covered cleanup, admission limits and failure reporting. Scheduled operation remains a separate requirement. |
+| 2027-01-01 | S31 | [Processor access](runs/2027-01-01-s31.md). Confirmed a verified Mac connection with the installed interpreter. Added private gateway files, isolated tool environments and updated development dependencies. |

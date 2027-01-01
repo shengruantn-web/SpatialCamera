@@ -375,7 +375,7 @@ export default function Studio() {
               return <li key={stage} className={i < current ? "complete" : i === current ? "current" : ""}><span>{i < current || active.status === "ready" ? <Check size={12} /> : i + 1}</span><div>{statusLabels[stage]}{stage === "queued" && current === 0 && <small>{active.research_export === 1 ? "Waiting for a Mac processor with COLMAP export enabled. You can close this page." : processor ? "Your capture is in the queue. The processor takes turns between accounts with captures waiting." : "Saved and waiting. No processor is connected right now. Processing starts on its own when this site’s operator connects one. You can close this page."}</small>}</div></li>;
             })}</ol>}
             {error && <div className="notice error" role="alert">{error}</div>}
-            {(active.status === "ready" || active.status === "failed") && <CaptureReport key={active.id} capture={active} onSignedOut={() => {
+            {(active.status === "ready" || active.status === "failed") && <CaptureReport key={`report-${active.id}`} capture={active} onSignedOut={() => {
               setServerError("You’re signed out. Sign in to see your captures."); setSignedOut(true);
             }} />}
             {active.status === "failed" && <button className="primary" onClick={retry}><RotateCcw size={16} /> Retry reconstruction</button>}
@@ -385,7 +385,7 @@ export default function Studio() {
               <a className="secondary-button research-download" href={`/api/captures/${active.id}/research.zip`} download>
                 <Download size={16} aria-hidden="true" /> Download COLMAP package · {formatBytes(active.research_bytes!)}
               </a>}
-            {active.status === "ready" && <SharePanel key={active.id} captureId={active.id} name={active.name} hasSpz={hasSpz} /> /* S8 share links */}
+            {active.status === "ready" && <SharePanel key={`share-${active.id}`} captureId={active.id} name={active.name} hasSpz={hasSpz} /> /* S8 share links */}
             <button className="text-button" onClick={clear}>Start another capture <ArrowRight size={15} /></button>
           </div> : opening ? <div className="job-panel">
             <h3>{opening.name}</h3>

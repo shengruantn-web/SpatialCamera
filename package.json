@@ -1,6 +1,6 @@
 {
   "name": "spatial-camera",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -63,6 +63,12 @@
   },
   "type": "module",
   "overrides": {
-    "ws@8.23.1": "8.23.4"
+    "ws@8.23.1": "8.23.4",
+    "@esbuild-kit/core-utils@3.3.2": {
+      "esbuild": "0.25.12"
+    },
+    "satori@0.33.5": {
+      "fflate": "0.7.5"
+    }
   }
 }

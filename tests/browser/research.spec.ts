@@ -64,11 +64,16 @@ test('a late upload manifest cannot apply another capture’s COLMAP choice afte
   await openStudio(page);
   const open = async (name: RegExp) => {
     await page.getByRole('button', { name: /My captures/ }).click();
+    await expect(page.getByRole('heading', { name: '2 captures', exact: true })).toBeVisible();
     await page.getByRole('button', { name }).click();
   };
   const previous = page.waitForRequest('**/api/captures/previous');
   await open(/^Original research capture/);
   await previous;
+  // A request can start before React has committed the opening panel.
+  // Switch only after the first upload is on screen, with its response still held.
+  await expect(page.getByRole('heading', { name: 'Original research capture' })).toBeVisible();
+  await expect(page.getByText('Opening your upload…', { exact: true })).toBeVisible();
   await open(/^Other upload/);
   const field = page.getByLabel('Name your capture');
   await expect(field).toHaveValue('Other upload');

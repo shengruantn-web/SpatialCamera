@@ -150,7 +150,7 @@ These rules protect every owner's data. The Worker trusts `oai-authenticated-use
 - **Anonymous paths.** Let anonymous requests reach these paths and no others: `/s/*`, `/privacy`, `/terms`, `/third-party-notices.txt`, `/_next/static/*` (the scripts and styles the share and legal pages load) and `/favicon.svg`. `/api/*` and the owner pages, `/` included, stay behind sign-in.
 - **Identity header.** Strip or overwrite `oai-authenticated-user-email` on every request, anonymous `/s/*` requests included, so no visitor can send their own.
 - **Client IP.** Forward the real client IP as `CF-Connecting-IP`. If the gateway sends its own address, all visitors share one rate-limit budget.
-- **GPU worker.** Give the GPU machine service access to `/api/worker/*` without making the site public. The worker sends any headers the gateway needs from the JSON in `SPATIAL_GATEWAY_HEADERS`, as well as `Authorization: Bearer <WORKER_TOKEN>`. The worker token does not get past Sites sign-in by itself.
+- **GPU worker.** Give the GPU machine service access to `/api/worker/*` without making the site public. The worker reads gateway service headers from a [private JSON file](WORKER.md#save-service-headers) or `SPATIAL_GATEWAY_HEADERS`. It also sends `Authorization: Bearer <WORKER_TOKEN>`. The worker token does not get past Sites sign-in by itself.
 
 *Worked when* `npm run smoke:prod` passes (step 12). It tests the anonymous paths, the identity header for anonymous requests and the worker's service access. Two checks it cannot make:
 
@@ -195,7 +195,9 @@ python3 gpu-worker/worker.py --check
 | `HTTP 404 … deploy the current one` | The site runs a build from before S20 |
 | `HTTP 3xx …`, or any `HTTP …` ending in `not the app's answer, …` | The gateway answered, usually with its sign-in. Fix the service access (step 8) |
 | `… returned a non-JSON response …` or `… JSON that is not the status …` | Something other than the app answered 200, often a gateway page. Check `SPATIAL_URL` and step 8 |
-| `Check failed: https://your-site/api/worker/status: <urlopen error …>` | DNS, TLS or network. Check `SPATIAL_URL` |
+| `TLS certificate verification failed` | Check the hostname, the server’s certificate chain and the Python interpreter’s CA bundle. [Mac trust settings](WORKER.md#5-check-the-connection) |
+| `Invalid or reserved gateway headers` | Check the [header format](WORKER.md#save-service-headers). Set only service credentials. |
+| `Request failed` | Check the URL, connection and gateway headers |
 
 The command exits 0 on success and 1 on any failure. It never prints the token or the gateway headers.
 
