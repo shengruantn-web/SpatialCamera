@@ -67,6 +67,8 @@
     "@esbuild-kit/core-utils@3.3.2": {
       "esbuild": "0.25.12"
     },
-    "fflate@0.7.3": "0.7.5"
+    "satori@0.33.5": {
+      "fflate": "0.7.5"
+    }
   }
 }
