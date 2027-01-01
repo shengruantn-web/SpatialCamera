@@ -21,6 +21,10 @@ test('a touch screen gets touch gestures in the viewer hint and the camera butto
 
 test('opening a ready capture brings its viewer into view', async ({ page }) => {
   test.setTimeout(90_000);
+  const keyErrors: string[] = [];
+  page.on('console', message => {
+    if (/children with the same key/i.test(message.text())) keyErrors.push(message.text());
+  });
   await page.route(url => url.pathname === '/api/captures', route => route.fulfill({ json: { captures: [ready] } }));
   await page.route(url => url.pathname === `/api/captures/${ready.id}/scene`, route => route.fulfill({ body: syntheticPly(3000), contentType: 'application/octet-stream' }));
   await openStudio(page);
@@ -30,6 +34,9 @@ test('opening a ready capture brings its viewer into view', async ({ page }) => 
   const viewer = page.getByRole('region', { name: '3D scene preview' });
   await expect(viewer.getByRole('heading', { name: 'Garden walk' })).toBeAttached();
   await expect(viewer).toBeInViewport({ ratio: 0.95 });
+  await expect(page.getByRole('button', { name: 'Download capture report' })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Share', exact: true })).toHaveCount(1);
+  expect(keyErrors).toEqual([]);
 });
 
 const fullscreenRefusals = {

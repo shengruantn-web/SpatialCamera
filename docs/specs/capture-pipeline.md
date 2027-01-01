@@ -707,6 +707,14 @@ It never returns a capture id, owner, name, object key, lease or error text; a t
 
 The Python transport sends `SpatialCamera-Worker` as the default User-Agent on both API calls and downloads. A gateway-specific User-Agent configured by the operator takes precedence. The Python probe displays only the counts and nullable ages listed above. Both clients distinguish the known API errors from arbitrary gateway responses and omit redirect destinations and unknown error payloads.
 
+#### Processor configuration (S31)
+
+The processor accepts one of `--gateway-headers-file` and `SPATIAL_GATEWAY_HEADERS`, or neither. The file must be a UTF-8 regular file of at most 16 KiB owned by the effective user, mode 0400 or 0600. The last path component cannot be a symbolic link. The worker checks the open descriptor. Both inputs use a JSON object whose keys are unique HTTP header names ignoring case and whose values are printable ASCII strings. Reject transport headers, owner identity assertions, forwarding headers, worker authentication and job leases. A configuration error exits 2 before making a request. Diagnostics omit header contents.
+
+The worker excludes `WORKER_TOKEN`, `SPATIAL_GATEWAY_HEADERS` and `MAINTENANCE_TOKEN` from the environments of the startup probe, Mac keep-awake utility and processing stages. These tools still run as the same trusted operating-system user. File permissions and operator access controls remain necessary.
+
+HTTPS requires certificate and hostname verification. On macOS only, if Python has neither a default CA file nor directory and both trust override variables are absent, the worker can use `/etc/ssl/cert.pem`. An unavailable bundle leaves Python’s default verification in effect. The worker never retries a failed verification against a different trust store. The [setup guide](../WORKER.md#save-service-headers) covers explicit settings and service files.
+
 ### 7.18 Trusted operator and fair starts (S24)
 
 ADR-0011 selects one dedicated deployment per invited lab, with its own D1, R2, gateway allowlist and worker token. `WORKER_TOKEN` remains deployment-wide: its holder can claim and process every account's inputs. This is trusted operator access, not tenant-scoped compute. Owner HTTP authorization, lease validation and opt-in sharing are unchanged.

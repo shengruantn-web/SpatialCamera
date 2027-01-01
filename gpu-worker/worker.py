@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -59,11 +61,28 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"Refused to follow a redirect ({msg}).", headers, fp)
 
 
+def _worker_https_context():
+    """Use the macOS CA bundle only when this Python installation has no trust paths."""
+    if sys.platform != "darwin" or "SSL_CERT_FILE" in os.environ or "SSL_CERT_DIR" in os.environ:
+        return None
+    try:
+        paths = ssl.get_default_verify_paths()
+        bundle = "/etc/ssl/cert.pem"
+        if paths.cafile or paths.capath or not Path(bundle).is_file():
+            return None
+        return ssl.create_default_context(cafile=bundle)
+    except OSError:
+        # A missing or unreadable bundle must not prevent local HTTP jobs. HTTPS
+        # still requires a valid chain and hostname through Python's defaults.
+        return None
+
+
 # Its own opener, never install_opener(): setup_mac.py downloads a release that does redirect.
 # Proxies only for https, which tunnels through CONNECT and stays encrypted end to end. An http_proxy would
 # receive a plain-http request whole, bearer token included, even one meant for 127.0.0.1.
 OPENER = urllib.request.build_opener(
     _RefuseRedirects,
+    urllib.request.HTTPSHandler(context=_worker_https_context()),
     urllib.request.ProxyHandler({scheme: url for scheme, url in urllib.request.getproxies().items() if scheme == "https"}))
 # Identify the processor on both API calls and streamed downloads. The private gateway
 # rejected urllib's generic default before the request reached the Worker. A configured
@@ -73,6 +92,65 @@ OPENER.addheaders = [("User-Agent", "SpatialCamera-Worker")]
 
 def urlopen(request, timeout):
     return OPENER.open(request, timeout=timeout)
+
+
+def _gateway_config(path):
+    if path is None:
+        return os.environ.get("SPATIAL_GATEWAY_HEADERS", "{}")
+    if "SPATIAL_GATEWAY_HEADERS" in os.environ:
+        raise ValueError("Choose either --gateway-headers-file or SPATIAL_GATEWAY_HEADERS.")
+    try:
+        # Inspect the open descriptor. A replacement between stat and read must
+        # never cause us to read a different file or block on a FIFO.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) not in (0o400, 0o600) or info.st_size > 16 * 1024):
+                raise OSError
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                data = source.read(16 * 1024 + 1)
+            if len(data) > 16 * 1024:
+                raise OSError
+            return data.decode("utf-8")
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError):
+        raise ValueError("Use a private UTF-8 gateway file you own, mode 0400 or 0600, at most 16 KiB.") from None
+
+
+def _gateway_headers(path=None):
+    """Read service credentials without allowing overrides of transport, identity or lease headers."""
+    reserved = re.compile(
+        r"authorization|host|x-job-lease|x-spatial-maintenance|forwarded|x-forwarded-.+|oai-authenticated-.+|"
+        r"cf-access-authenticated-.+|cf-access-jwt-assertion|remote-user|x-(?:authenticated|auth-request|remote|original)-.+|"
+        r"connection|content-length|content-type|transfer-encoding|proxy-authorization|upgrade", re.I)
+
+    def from_pairs(pairs):
+        headers = {}
+        seen = set()
+        for name, value in pairs:
+            if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name) or reserved.fullmatch(name)
+                    or name.lower() in seen or not isinstance(value, str) or not re.fullmatch(r"[ -~]*", value)):
+                raise ValueError
+            seen.add(name.lower())
+            headers[name] = value
+        return headers
+
+    raw = _gateway_config(path)
+    try:
+        data = json.loads(raw, object_pairs_hook=from_pairs)
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid or reserved gateway headers. Use a JSON object of service headers.") from None
+
+
+def _stage_environment():
+    """Only the parent talks to the site. Keep its credentials out of external tools."""
+    return {name: value for name, value in os.environ.items()
+            if name not in ("WORKER_TOKEN", "SPATIAL_GATEWAY_HEADERS", "MAINTENANCE_TOKEN")}
 
 
 def validate_base_url(url):
@@ -367,7 +445,7 @@ class Worker:
     def __init__(self, base_url, token, iterations, backend="nerfstudio", brush="brush_app",
                  max_resolution=1200, max_splats=300000, *, heartbeat_interval=25,
                  retry_delays=(5, 15, 45, 120), recovery_dir=None, ffmpeg="ffmpeg", ffprobe="ffprobe",
-                 preview="off", preview_frames=PREVIEW_FRAMES):
+                 preview="off", preview_frames=PREVIEW_FRAMES, gateway_headers_file=None):
         problem = validate_base_url(base_url)
         if problem:
             raise ValueError(problem)
@@ -393,7 +471,7 @@ class Worker:
         if preview == "fast" and not 12 <= preview_frames <= 100:
             raise ValueError("Choose 12–100 preview frames.")
         # Optional headers supplied by the chosen hosting gateway; never log them.
-        self.gateway_headers = json.loads(os.environ.get("SPATIAL_GATEWAY_HEADERS", "{}"))
+        self.gateway_headers = _gateway_headers(gateway_headers_file)
 
     def request(self, path, method="GET", payload=None, lease=None, raw=False, headers=None):
         headers = {**(headers or {}), **self.gateway_headers, "Authorization": f"Bearer {self.token}"}
@@ -786,7 +864,7 @@ class Worker:
         # EXIT_SIGNALS.sleep() or after terminate_process_group() returns.
         with log_path.open("wb") as log, EXIT_SIGNALS.deferred():
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
-                                       start_new_session=True, cwd=cwd)
+                                       start_new_session=True, cwd=cwd, env=_stage_environment())
             try:
                 deadline = time.monotonic() + timeout
                 while process.poll() is None:
@@ -818,7 +896,7 @@ class Worker:
                         caffeinate = subprocess.Popen(
                             ["caffeinate", "-i", "-w", str(os.getpid())],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
+                            start_new_session=True, env=_stage_environment())
                     except OSError as exc:
                         if not self.keep_awake_warned:
                             print(f"Mac keep-awake unavailable ({type(exc).__name__}); continuing without it.", flush=True)
@@ -1123,8 +1201,13 @@ def check_connection(worker, show_status=False):
         print(f"Check failed: HTTP {exc.code} from {where}: {hint}", file=sys.stderr, flush=True)
         return 1
     except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
-        hint = ("The worker endpoint returned a non-JSON response. Check hosting gateway authentication."
-                if isinstance(exc, RuntimeError) else "Request failed. Check the URL, connection and gateway headers.")
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            hint = "TLS certificate verification failed. Check the site hostname, server chain and Python CA bundle."
+        elif isinstance(exc, RuntimeError):
+            hint = "The worker endpoint returned a non-JSON response. Check hosting gateway authentication."
+        else:
+            hint = "Request failed. Check the URL, connection and gateway headers."
         print(f"Check failed: {where}: {hint}", file=sys.stderr, flush=True)
         return 1
     if status is None:
@@ -1151,6 +1234,8 @@ if __name__ == "__main__":
                              "7 days, never after a lost lease). Off by default, so nothing of a capture stays "
                              "on this machine after its job")
     parser.add_argument("--env-file", type=Path, help="Read WORKER_TOKEN from a local dotenv file without executing it")
+    parser.add_argument("--gateway-headers-file", type=Path,
+                        help="Read service headers from a private JSON file instead of SPATIAL_GATEWAY_HEADERS")
     parser.add_argument("--once", action="store_true", help="Process at most one queued capture and exit")
     parser.add_argument("--check", action="store_true",
                         help="Prove the URL, WORKER_TOKEN and gateway access with one read-only request, then exit")
@@ -1172,16 +1257,23 @@ if __name__ == "__main__":
                 token = value.strip().strip("\"'")
     if len(token) < 32:
         parser.error("WORKER_TOKEN must contain at least 32 characters and match the web server.")
-    if args.check or args.status:
-        sys.exit(check_connection(Worker(args.url, token, args.iterations), show_status=args.status))
+    checking = args.check or args.status
+    try:
+        client = Worker(args.url, token, args.iterations, args.backend, args.brush,
+                        args.max_resolution, args.max_splats, recovery_dir=args.recovery_dir,
+                        ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
+                        preview="off" if checking else args.preview, preview_frames=args.preview_frames,
+                        gateway_headers_file=args.gateway_headers_file)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if checking:
+        sys.exit(check_connection(client, show_status=args.status))
     if args.iterations < 1000 or args.iterations > 30000:
         parser.error("Choose 1000–30000 iterations.")
     if not 256 <= args.max_resolution <= 4096 or not 1000 <= args.max_splats <= 1000000:
         parser.error("Use resolution 256–4096 and 1,000–1,000,000 splats.")
     if args.preview != "off" and args.backend != "brush":
         parser.error("--preview needs --backend brush; the CUDA preview is not built yet (ADR-0008).")
-    if args.preview == "fast" and not 12 <= args.preview_frames <= 100:
-        parser.error("Choose 12–100 preview frames.")
     if args.backend == "brush":
         # Importing pycolmap installs signal handlers. Only the alignment
         # subprocess may import it; the worker must retain EXIT_SIGNALS.
@@ -1191,7 +1283,8 @@ if __name__ == "__main__":
         if importlib.util.find_spec("pycolmap") is None:
             parser.error("Missing pycolmap. Run npm run setup:mac first.")
         try:
-            probe = subprocess.run([sys.executable, "-c", "import pycolmap"], capture_output=True, text=True, timeout=120)
+            probe = subprocess.run([sys.executable, "-c", "import pycolmap"], capture_output=True, text=True,
+                                   timeout=120, env=_stage_environment())
         except (OSError, subprocess.TimeoutExpired) as exc:
             parser.error(f"Could not check pycolmap ({exc}). Run npm run setup:mac first.")
         if probe.returncode != 0:
@@ -1206,7 +1299,4 @@ if __name__ == "__main__":
     if missing_video:
         print(f"Warning: {' and '.join(missing_video)} not found; video captures will fail until ffmpeg is installed "
               "(brew install ffmpeg).", flush=True)
-    Worker(args.url, token, args.iterations, args.backend, args.brush,
-           args.max_resolution, args.max_splats, recovery_dir=args.recovery_dir,
-           ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
-           preview=args.preview, preview_frames=args.preview_frames).serve(args.once)
+    client.serve(args.once)
