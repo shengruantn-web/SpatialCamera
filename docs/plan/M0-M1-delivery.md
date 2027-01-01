@@ -91,13 +91,17 @@ These three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existi
 | S27 · R6.3 | A contributor can request a private, portable photo and camera package on the Mac backend. | Tie the exact registered pixels and cameras to the winning result. Test opt-in, unsupported workers, publication, retry, quotas, deletion and isolation. Import with a separate reader and reproject observations. Keep real lab acceptance open until an evaluator repeats it. |
 | S28 · R6.4 | A pilot lead can assess a fixed cohort without discarding unfinished or failed scenes. | Validate saved reports, denominators, repeat attempts, missing values, operator costs and time comparisons. A synthetic rehearsal cannot establish demand or a purchase. |
 
+## Private rollout follow-up (S29)
+
+Verify the merged source, package contents, migration results and owner-only audience. Test the actual processor connection without claiming an existing capture. Keep private gateway checks separate from public sharing. Record any missing scheduled cleanup heartbeat and verify the operator can diagnose it. [Evidence](runs/2027-01-01-s29.md)
+
 ## Outstanding hardware, deployment and public-launch evidence
 
 - CUDA/Nerfstudio validation and the S11 model run: no NVIDIA GPU on this machine. Needs a Linux GPU or RunPod access.
 - M0 exit: 10 real captures on both backends, and measuring the v1 metric targets (PRD §5) against them. `GET /api/metrics` (S15) computes them once there are captures to measure.
 - WebXR on a real headset (Quest Browser, PC VR): S16 is tested with a stubbed session only.
 - Historical engineering sign-offs for ADR-0008’s preview amendment and ADR-0007’s LOD tier are accepted for the sandbox under delegated authority; their production/hardware evidence remains scoped separately.
-- Launch steps requiring deployment access, devices or verified operator facts (M6): the deploy and the merge to `main`; `smoke:prod` against the live site; the gateway's anonymous paths and header stripping; whether Sites runs the cron; a pass on real iOS and Android devices; a real GPU run on the production route; production Lighthouse; verified operator identity for ADR-0011; and public-launch facts D2–D4.
+- Launch steps requiring deployment access, devices or verified operator facts (M6): public deployment acceptance after the private merge and deploy, `smoke:prod` with the public gateway rules, the gateway's anonymous paths and header stripping; whether Sites runs the cron; a pass on real iOS and Android devices; a real GPU run on the production route; production Lighthouse; verified operator identity for ADR-0011; and public-launch facts D2–D4.
 
 ## Status log
 
@@ -144,3 +148,4 @@ These three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existi
 | 2027-01-01 | S26 | [0.5.0 evidence](runs/2027-01-01-s26.md). Owner JSON report and measured Studio details. Reviewed commit `0e57d7b` passed branch and pull request CI. |
 | 2027-01-01 | S27 | [0.6.0 evidence](runs/2027-01-01-s27.md). Reviewed commit `489144c` passed both CI runs. Fresh, checkpoint retry and mixed-orientation imports were checked on one Mac scene. An evaluator’s independent import remains open. |
 | 2027-01-01 | S28 | [Offline pilot rehearsal](runs/2027-01-01-s28.md). A ten-scene declaration, complete attempt history, measured costs and paired time feed private text, JSON and printable summaries. A real agreed batch and its commercial outcomes remain open. |
+| 2027-01-01 | S29 | [Private rollout](runs/2027-01-01-s29.md). Main and Sites version 2 match. Processor authentication verified after identifying the client. Scheduled maintenance remains unverified. |

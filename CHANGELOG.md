@@ -2,6 +2,12 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.7.1 — 2027-01-01 — Private deployment checks (S29)
+
+- The processor identifies itself on API calls and streamed downloads. The hosted gateway now accepts the authenticated Python status check.
+- Run `npm run smoke:private -- https://your-site` on an owner-private Sites installation. Check public launch separately with `smoke:prod`. Both commands fail when scheduled cleanup has no recent heartbeat.
+- Operator checks reject incomplete queue responses, avoid echoing gateway error text and display only documented status fields. [Deployment evidence](docs/plan/runs/2027-01-01-s29.md)
+
 ## 0.7.0 — 2027-01-01 — Offline pilot review (S28)
 
 - Declare ten scenes before processing and evaluate every first attempt, retry and reshoot. The [pilot worksheet](docs/plan/pilot-review.md) keeps missing measurements visible and computes costs only with sufficient evidence.
