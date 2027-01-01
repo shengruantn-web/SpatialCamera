@@ -8,6 +8,7 @@ import { MAX_DECODE_PIXELS, megapixels, withinDecodeLimit } from "../lib/capture
 import { handleOwnerShares } from "./share"; // S8
 import { handleMetrics } from "./metrics"; // S15
 import { contentDisposition } from "./download"; // S22
+import { digestCheck, researchFormat } from "./research";
 
 export interface ApiEnv {
   DB: D1Database;
@@ -27,6 +28,8 @@ type Job = {
   preview_key: string | null; preview_bytes: number | null; // S11 (ADR-0008)
   lod_key: string | null; lod_bytes: number | null; // S12 (ADR-0007)
   checkpoint_key: string | null; // S13 (spec §7.14)
+  research_export: number; research_bytes: number | null; research_key: string | null;
+  research_ply_sha256: string | null; research_sha256: string | null; extracted_frame_count: number | null;
 };
 type ImageRow = { id: string; name: string; bytes: number; mime: string; uploaded: number; object_key: string | null };
 // S11 (ADR-0008): `previewing` comes first, and only for a worker that asked for it at claim.
@@ -37,7 +40,7 @@ const ACTIVE_SQL = active.map(status => `'${status}'`).join(",");
 // concurrent requests cannot both pass a check only one of them fits.
 const OWNER_ACTIVE = `(SELECT COUNT(*) FROM captures WHERE owner=?1 AND status IN ('uploading','queued',${ACTIVE_SQL}))`;
 /** Declared photo and video bytes (a video until it is dropped after processing) plus every stored result. */
-const OWNER_STORED = `(SELECT COALESCE(SUM(COALESCE(result_bytes,0)+COALESCE(spz_bytes,0)+COALESCE(lod_bytes,0)+COALESCE(preview_bytes,0)+COALESCE(checkpoint_bytes,0)
+const OWNER_STORED = `(SELECT COALESCE(SUM(COALESCE(result_bytes,0)+COALESCE(spz_bytes,0)+COALESCE(lod_bytes,0)+COALESCE(preview_bytes,0)+COALESCE(checkpoint_bytes,0)+COALESCE(research_bytes,0)
   +CASE WHEN video_key IS NOT NULL OR status='uploading' THEN COALESCE(video_bytes,0) ELSE 0 END
   +(SELECT COALESCE(SUM(bytes),0) FROM images WHERE capture_id=captures.id)),0) FROM captures WHERE owner=?1 AND status!='deleting')`;
 const TOO_MANY_ACTIVE = `You already have ${MAX_ACTIVE_CAPTURES} captures uploading or processing. Wait for one to finish, or delete one that is still uploading, then try again.`;
@@ -59,7 +62,7 @@ const publicFields = ["id", "name", "status", "created_at", "updated_at", "image
   "spz_bytes", "queued_at", "aligning_at", "training_at", "exporting_at", "ready_at", "failed_at", "alignment_ratio",
   "source_kind", "video_bytes", "video_uploaded", "keep_video", "video_stored", // S10
   "previewing_at", "preview_bytes", // S11
-  "lod_bytes"] as const; // S12
+  "lod_bytes", "research_export", "research_bytes"] as const;
 // S10: `video_stored` is derived, so the video's R2 key never leaves the server.
 const VIDEO_STORED = "(video_key IS NOT NULL AND video_uploaded=1)";
 const publicColumns = publicFields.map(field => field === "video_stored" ? `${VIDEO_STORED} AS video_stored` : field).join(",");
@@ -72,7 +75,7 @@ const publicColumns = publicFields.map(field => field === "video_stored" ? `${VI
 // S12: `lod_bytes` is recorded and published like `spz_bytes`, so it too reads as null before `ready`.
 const toPublic = (row: Record<string, unknown>) => Object.fromEntries(publicFields.map(field =>
   [field, (field === "uploaded_count" && row.status !== "uploading" ? row.image_count
-    : (field === "spz_bytes" || field === "lod_bytes") && row.status !== "ready" ? null
+    : (field === "spz_bytes" || field === "lod_bytes" || field === "research_bytes") && row.status !== "ready" ? null
     : field === "preview_bytes" && !active.includes(String(row.status)) ? null
     : field === "video_stored" && !("video_stored" in row) ? Number(row.video_key != null && row.video_uploaded === 1) : row[field]) ?? null]));
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
@@ -83,7 +86,7 @@ function fail(message: string, status = 400): never { throw new ApiError(message
  * What an attempt recorded but did not publish, cleared whenever it stops (fails, expires) or a new attempt
  * claims: its SPZ, S11 its preview and S12 its LOD. Attempt GC deletes the objects once nothing references them.
  */
-const UNPUBLISHED_CLEARED = "spz_key=NULL,spz_bytes=NULL,preview_key=NULL,preview_bytes=NULL,lod_key=NULL,lod_bytes=NULL";
+const UNPUBLISHED_CLEARED = "spz_key=NULL,spz_bytes=NULL,preview_key=NULL,preview_bytes=NULL,lod_key=NULL,lod_bytes=NULL,research_key=NULL,research_bytes=NULL,research_ply_sha256=NULL,research_sha256=NULL";
 const isStale = (row: { status?: unknown; updated_at?: unknown }, now: number) =>
   active.includes(String(row.status)) && Number(row.updated_at) < now - LEASE_TTL_MS;
 /**
@@ -155,16 +158,20 @@ export const publishedLodKey = (row: Pick<Job, "status" | "lod_key" | "lod_bytes
 function captureReport(job: Job) {
   if (job.status !== "ready" && job.status !== "failed") fail("The capture is still in progress.", 409);
   const base = `/api/captures/${encodeURIComponent(job.id)}`;
-  const artifacts: Record<string, { bytes: number | null; path: string }> = {};
+  const artifacts: Record<string, { bytes: number | null; path: string; sha256?: string }> = {};
   if (job.status === "ready") {
     artifacts.ply = { bytes: job.result_bytes, path: `${base}/result.ply?download` };
     if (publishedSpzKey(job)) artifacts.spz = { bytes: job.spz_bytes, path: `${base}/scene` };
     if (publishedLodKey(job)) artifacts.lod_spz = { bytes: job.lod_bytes, path: `${base}/scene?lod=0` };
+    if (job.research_export && job.research_key && job.research_sha256 && job.research_ply_sha256) {
+      artifacts.colmap_zip = { bytes: job.research_bytes, path: `${base}/research.zip`, sha256: job.research_sha256 };
+      artifacts.ply.sha256 = job.research_ply_sha256;
+    }
   }
   return Response.json({
     schema_version: 1, scope: "current_attempt", capture_id: job.id, source_kind: job.source_kind, status: job.status,
     declared_photo_count: job.source_kind === "photos" ? job.image_count : null,
-    extracted_frame_count: null, alignment_ratio: job.alignment_ratio,
+    extracted_frame_count: job.source_kind === "video" ? job.extracted_frame_count : null, alignment_ratio: job.alignment_ratio,
     timestamps_ms: {
       queued: job.queued_at, previewing: job.previewing_at, aligning: job.aligning_at, training: job.training_at,
       exporting: job.exporting_at, ready: job.ready_at, failed: job.failed_at,
@@ -214,7 +221,7 @@ const deleteAttempt = (bucket: R2Bucket, dir: string, why: string) =>
   deleteUnder(bucket, `${dir}/`).catch(error => console.error(`Could not delete ${why}`, dir, error));
 /**
  * Attempt garbage collection (C3, spec §7.7). Every claim marks its capture `gc_pending`. Once the capture
- * is terminal, everything under `{id}/attempts/` except the published PLY, SPZ and LOD is garbage: an attempt
+ * is terminal, everything under `{id}/attempts/` except the published PLY, SPZ LOD and requested COLMAP package is garbage: an attempt
  * that died between its SPZ and its PLY, a superseded attempt, a duplicate PUT that lost. For a `failed`
  * capture, objects stored after it failed are left alone in case they belong to a newer attempt (the owner
  * may resubmit between this read and the listing); that attempt's own checks clean them up.
@@ -229,11 +236,11 @@ const deleteAttempt = (bucket: R2Bucket, dir: string, why: string) =>
 async function collectCapture(env: Pick<ApiEnv, "DB" | "BUCKET">, id: string, budget: Budget) {
   if (budget.left < GC_MIN_PER_CAPTURE) return false;
   spend(budget);
-  const row = await env.DB.prepare("SELECT status,result_key,spz_key,spz_bytes,lod_key,lod_bytes,updated_at,source_kind,video_key,keep_video FROM captures WHERE id=?").bind(id)
-    .first<Published & Pick<Job, "lod_key" | "lod_bytes" | "source_kind" | "video_key" | "keep_video"> & { updated_at: number }>();
+  const row = await env.DB.prepare("SELECT status,result_key,spz_key,spz_bytes,lod_key,lod_bytes,research_key,updated_at,source_kind,video_key,keep_video FROM captures WHERE id=?").bind(id)
+    .first<Published & Pick<Job, "lod_key" | "lod_bytes" | "research_key" | "source_kind" | "video_key" | "keep_video"> & { updated_at: number }>();
   if (!row || (row.status !== "ready" && row.status !== "failed")) return false;
   const video = row.status === "ready" && row.source_kind === "video"; // S10
-  const keep = new Set([row.status === "ready" ? row.result_key : null, publishedSpzKey(row), publishedLodKey(row)].filter(Boolean));
+  const keep = new Set([row.status === "ready" ? row.result_key : null, publishedSpzKey(row), publishedLodKey(row), row.status === "ready" ? row.research_key : null].filter(Boolean));
   // Two in reserve: the mark update below, and recording a failure should the next call throw; S10: two
   // more for the video prefix's list and delete.
   const more = await deleteUnder(env.BUCKET, `${id}/attempts/`,
@@ -454,7 +461,7 @@ async function readJson(request: Request) {
 /** Follows the whole upload after its first bytes were vetted; `false` from either call rejects it (400). */
 type SplatCheck = { write(chunk: Uint8Array<ArrayBuffer>): Promise<boolean>; end(): Promise<boolean>; abort(): void };
 type SplatFormat = {
-  label: string; max: number; contentType: string; invalid: string;
+  label: string; max: number; contentType: string; invalid: string; prefixBytes?: number;
   /** Vets the first bytes (at least 16 KB unless the file is shorter); null rejects before anything is stored. */
   inspect(prefix: Uint8Array<ArrayBuffer>, length: number): Promise<SplatCheck | null> | SplatCheck | null;
 };
@@ -563,7 +570,7 @@ async function storeSplat(request: Request, bucket: R2Bucket, key: string, forma
   const prefix: Uint8Array<ArrayBuffer>[] = [];
   let read = 0;
   try {
-    while (read < 16384) {
+    while (read < (format.prefixBytes ?? 16384)) {
       const next = await reader.read();
       if (next.done) break;
       prefix.push(next.value);
@@ -811,7 +818,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // (older workers send `{}`) starts in `aligning` as before. The response names the stage.
         // S18a: read under a 4 KB cap as it streams (413 past it), before anything is written.
         const raw = request.body ? await boundedBody(request, CLAIM_BODY_BYTES) : new Uint8Array();
-        let asked: { preview?: unknown } | null = null;
+        let asked: { preview?: unknown; research_export?: unknown } | null = null;
         try { asked = JSON.parse(new TextDecoder().decode(raw)); } catch { /* any other body: `aligning` */ }
         // Expire dead attempts first so their captures can be resubmitted.
         await sweepStaleLeases(env.DB, now);
@@ -824,26 +831,26 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // A turn is a job start, not a GPU-time promise. New owners start ahead of served owners.
         const [claimedRows] = await env.DB.batch([
           env.DB.prepare(`UPDATE captures SET status='${stage}',lease=?,${UNPUBLISHED_CLEARED},gc_pending=1,${stage}_at=?,updated_at=?
-            WHERE id=(SELECT c.id FROM captures c LEFT JOIN owner_dispatch d ON d.owner=c.owner WHERE c.status='queued'
+            WHERE id=(SELECT c.id FROM captures c LEFT JOIN owner_dispatch d ON d.owner=c.owner WHERE c.status='queued' AND (c.research_export=0 OR ?=1)
               ORDER BY COALESCE(d.last_turn,0),COALESCE(c.queued_at,c.created_at),c.created_at,c.id LIMIT 1)
-            AND status='queued' RETURNING id,status,image_count,source_kind,video_bytes,video_mime,checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs`)
-            .bind(lease, now, now),
+            AND status='queued' RETURNING id,status,image_count,source_kind,research_export,video_bytes,video_mime,checkpoint_key,checkpoint_bytes,checkpoint_backend,checkpoint_version,checkpoint_inputs`)
+            .bind(lease, now, now, asked?.research_export === true ? 1 : 0),
           env.DB.prepare(`INSERT INTO owner_dispatch (owner,last_turn)
             SELECT owner,(SELECT COALESCE(MAX(last_turn),0)+1 FROM owner_dispatch) FROM captures
             WHERE status=? AND updated_at=? AND lease=?
             ON CONFLICT(owner) DO UPDATE SET last_turn=excluded.last_turn`).bind(stage, now, lease),
         ]);
-        const job = claimedRows.results[0] as ({ id: string; status: string; image_count: number; source_kind: string; video_bytes: number | null; video_mime: string | null }
+        const job = claimedRows.results[0] as ({ id: string; status: string; image_count: number; source_kind: string; research_export: number; video_bytes: number | null; video_mime: string | null }
           & { checkpoint_key: string | null; checkpoint_bytes: number | null; checkpoint_backend: string | null; checkpoint_version: string | null; checkpoint_inputs: string | null }) | undefined;
         if (!job) return json({ job: null });
-        const { video_bytes: bytes, video_mime: mime, checkpoint_key: checkpointKey, checkpoint_bytes: checkpointBytes, checkpoint_backend: backend,
+        const { research_export, video_bytes: bytes, video_mime: mime, checkpoint_key: checkpointKey, checkpoint_bytes: checkpointBytes, checkpoint_backend: backend,
           checkpoint_version: version, checkpoint_inputs: inputs, ...claimed } = job;
         // S13 (spec §7.14): what the worker needs to decide whether to download it; never the R2 key.
         const checkpoint = checkpointKey ? { backend, version, inputs, bytes: checkpointBytes } : null;
         // S10: a video job has no images; the worker downloads `worker/{id}/video` and extracts frames.
         if (job.source_kind === "video") return json({ job: { ...claimed, lease, images: [], video: { bytes, mime }, checkpoint } });
         const images = await env.DB.prepare("SELECT id,name,mime FROM images WHERE capture_id=? AND uploaded=1 ORDER BY id").bind(job.id).all();
-        return json({ job: { ...claimed, lease, images: images.results, checkpoint } });
+        return json({ job: { ...claimed, lease, research_export: research_export === 1, images: images.results, checkpoint } });
       }
       const job = await env.DB.prepare("SELECT * FROM captures WHERE id=?").bind(path[2] ?? "").first<Job>();
       const lease = request.headers.get("x-job-lease") ?? "";
@@ -851,7 +858,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       // publishes the attempt in one conditional UPDATE. Workers that predate SPZ only ever send `result`.
       // S11: `preview.spz` stores and records the attempt's preview while it is `previewing`.
       // S12: `result.lod.spz` stores and records the attempt's coarse LOD, which publishes with the PLY like the SPZ.
-      const isResultPut = ["result", "result.spz", "result.lod.spz", "preview.spz"].includes(path[3]) && request.method === "PUT";
+      const isResultPut = path.length === 4 && ["result", "result.spz", "result.lod.spz", "preview.spz", "research.zip"].includes(path[3]) && request.method === "PUT";
       const attemptDir = isResultPut && job && lease ? await attemptDirFor(job.id, lease) : null;
       // Idempotent finalisation: the attempt that published may repeat its PUTs (e.g. the response was
       // lost) and gets 200 without writing anything. Recognised by its published key's attempt directory,
@@ -921,8 +928,8 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         if (!input || typeof input !== "object") fail("Invalid processing transition.");
         const next = input.status;
         if (next !== "failed" && (!active.includes(next) || active.indexOf(next) < active.indexOf(job.status) || active.indexOf(next) > active.indexOf(job.status) + 1)) fail("Invalid processing transition.");
-        let alignmentRatio: number | null;
-        try { ({ alignmentRatio } = parseWorkerMetrics(input.metrics)); }
+        let alignmentRatio: number | null, extractedFrameCount: number | null;
+        try { ({ alignmentRatio, extractedFrameCount } = parseWorkerMetrics(input.metrics, job.source_kind === "video")); }
         catch (error) { fail(error instanceof Error ? error.message : "Invalid worker metrics."); }
         const error = next === "failed" ? String(input.error ?? "Reconstruction failed. Try a capture with more overlap.").slice(0, 400) : null;
         // Timestamp taken after the body is read, and updated_at only moves forward: a delayed
@@ -933,8 +940,8 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // Column names come from the fixed whitelist above (active stages + failed).
         const stamp = next !== job.status ? `,${next}_at=?` : "";
         const clearLease = next === "failed" ? `,lease=NULL,${UNPUBLISHED_CLEARED}` : "";
-        const result = await env.DB.prepare(`UPDATE captures SET status=?,error=?,updated_at=MAX(updated_at,?),alignment_ratio=COALESCE(?,alignment_ratio)${stamp}${clearLease} WHERE id=? AND lease=? AND status=? AND updated_at>=?`)
-          .bind(next, error, at, alignmentRatio, ...(stamp ? [at] : []), job.id, job.lease, job.status, at - LEASE_TTL_MS).run();
+        const result = await env.DB.prepare(`UPDATE captures SET status=?,error=?,updated_at=MAX(updated_at,?),alignment_ratio=COALESCE(?,alignment_ratio),extracted_frame_count=COALESCE(?,extracted_frame_count)${stamp}${clearLease} WHERE id=? AND lease=? AND status=? AND updated_at>=?`)
+          .bind(next, error, at, alignmentRatio, extractedFrameCount, ...(stamp ? [at] : []), job.id, job.lease, job.status, at - LEASE_TTL_MS).run();
         if (!result.meta.changes) fail("Job changed while updating.", 409);
         return json({ ok: true });
       }
@@ -966,17 +973,47 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         const dir = attemptDir;
         // This request's object was stored but not recorded. If this attempt already published (a
         // duplicate PUT won), the published objects are other keys: drop only ours and acknowledge.
-        // Otherwise the attempt has lost its lease and nothing it stored can ever be published.
-        const unpublished = async (ownKey: string, at: number) => {
+        // A package can be refused for quota or replaced during a PLY upload on a still-live
+        // lease. Only discard the other objects if this attempt can no longer publish.
+        const unpublished = async (ownKey: string, at: number, quota = false) => {
           // S7: our own key first, by name. deleteAttempt below lists one page, which need not include it
           // (many late PUTs of one attempt); what it misses is left to GC or the deletion tombstone sweep.
           await env.BUCKET.delete(ownKey).catch(error => console.error("Could not delete unrecorded result", ownKey, error));
-          const current = await env.DB.prepare("SELECT status,result_key FROM captures WHERE id=?").bind(job.id).first<Pick<Job, "status" | "result_key">>();
+          const current = await env.DB.prepare("SELECT status,result_key,lease,updated_at FROM captures WHERE id=?").bind(job.id).first<Pick<Job, "status" | "result_key" | "lease" | "updated_at">>();
           if (current?.status === "ready" && inDir(current.result_key, dir)) return json({ ok: true });
+          if (current?.lease === lease && current.status === "exporting" && !isStale(current, at)) {
+            if (quota) fail("The COLMAP package exceeds the remaining storage quota.", 413);
+            fail("The COLMAP package changed during the upload.", 409);
+          }
           await deleteAttempt(env.BUCKET, dir, "unpublished attempt");
           await expireCapture(env.DB, job.id, at);
           fail("Job lease expired.", 409);
         };
+        if (path[3] === "research.zip") {
+          if (!job.research_export || job.source_kind !== "photos") fail("This capture did not request a COLMAP package.", 409);
+          const hash = request.headers.get("x-research-sha256") ?? "";
+          if (!SHA256_HEX.test(hash)) fail("Supply the COLMAP package checksum in X-Research-SHA256.");
+          const images = await env.DB.prepare("SELECT id,mime FROM images WHERE capture_id=? AND uploaded=1 ORDER BY id")
+            .bind(job.id).all<Pick<ImageRow, "id" | "mime">>();
+          if (images.results.length !== job.image_count) fail("Incomplete capture photos.", 409);
+          const key = `${dir}/research.${crypto.randomUUID()}.zip`;
+          const format = researchFormat(job.id, images.results, hash);
+          const bytes = await storeSplat(request, env.BUCKET, key, format, deadline);
+          const done = Date.now();
+          // Charge once for the newest package. A retry that replaces a recorded package is
+          // checked against the same owner snapshot as the update that switches the key.
+          const [previous, recorded] = await committing(env.BUCKET, key, () => env.DB.batch([
+            env.DB.prepare("SELECT research_key FROM captures WHERE id=?").bind(job.id),
+            env.DB.prepare(`UPDATE captures SET research_key=?2,research_bytes=?3,research_sha256=?4,research_ply_sha256=?5
+              WHERE owner=?1 AND id=?6 AND lease=?7 AND status='exporting' AND updated_at>=?8
+              AND research_export=1 AND source_kind='photos' AND ${OWNER_STORED} - COALESCE(research_bytes,0) + ?3 <= ?9`)
+              .bind(job.owner, key, bytes, hash, format.plyHash, job.id, lease, done - LEASE_TTL_MS, MAX_OWNER_STORAGE_BYTES),
+          ]));
+          if (!recorded.meta.changes) return await unpublished(key, done, true);
+          const replaced = (previous.results[0] as { research_key: string | null } | undefined)?.research_key;
+          if (replaced && replaced !== key) await env.BUCKET.delete(replaced).catch(error => console.error("Could not delete replaced COLMAP package", replaced, error));
+          return json({ ok: true });
+        }
         // S12 (spec §7.13): the coarse LOD goes through the same steps as the SPZ, into its own columns.
         const sidecar = path[3] === "result.spz" ? "spz" : path[3] === "result.lod.spz" ? "lod" : null;
         if (sidecar) {
@@ -999,8 +1036,19 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
           if (replaced && replaced !== spzKey) await env.BUCKET.delete(replaced).catch(error => console.error(`Could not delete replaced ${sidecar.toUpperCase()}`, replaced, error));
           return json({ ok: true });
         }
+        let plyFormat = PLY;
+        if (job.research_export) {
+          const hash = job.research_ply_sha256;
+          if (!inDir(job.research_key, dir) || !job.research_bytes || !job.research_sha256 || !hash) {
+            fail("Upload the requested COLMAP package before its PLY.", 409);
+          }
+          plyFormat = {
+            ...PLY, invalid: "Expected the valid Gaussian PLY identified by this COLMAP package.",
+            inspect: async (prefix, length) => await PLY.inspect(prefix, length) ? digestCheck(hash) : null,
+          };
+        }
         const key = uploadKeyIn(dir, "ply");
-        const bytes = await storeSplat(request, env.BUCKET, key, PLY, deadline); // S7: deadline
+        const bytes = await storeSplat(request, env.BUCKET, key, plyFormat, deadline);
         // The lease must still be fresh when the upload completes, not just when it started: an
         // attempt that stopped heartbeating mid-upload has expired even if no sweep has run yet.
         // (The worker heartbeats throughout the upload, so a live long upload stays fresh.)
@@ -1011,8 +1059,13 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
         // S12: the LOD this attempt recorded publishes too. Claim, failure and expiry clear it, so it is
         // already this attempt's; the prefix test (SET reads the old row) keeps any other attempt's out.
         const own = `${dir}/`;
-        const result = await committing(env.BUCKET, key, () => env.DB.prepare("UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL,preview_key=NULL,preview_bytes=NULL,lod_bytes=CASE WHEN substr(lod_key,1,?)=? THEN lod_bytes END,lod_key=CASE WHEN substr(lod_key,1,?)=? THEN lod_key END WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?")
-          .bind(key, bytes, done, done, own.length, own, own.length, own, job.id, lease, done - LEASE_TTL_MS).run()); // S7: committing()
+        // A replacement can land while we stream. A lost response can also cause a retry of
+        // identical ZIP bytes at a new key. Require the same attempt and both content hashes.
+        const result = await committing(env.BUCKET, key, () => env.DB.prepare(`UPDATE captures SET status='ready',result_key=?,result_bytes=?,ready_at=?,updated_at=MAX(updated_at,?),lease=NULL,error=NULL,preview_key=NULL,preview_bytes=NULL,lod_bytes=CASE WHEN substr(lod_key,1,?)=? THEN lod_bytes END,lod_key=CASE WHEN substr(lod_key,1,?)=? THEN lod_key END
+          WHERE id=? AND lease=? AND status='exporting' AND updated_at>=?
+          AND (research_export=0 OR (substr(research_key,1,?)=? AND research_sha256=? AND research_ply_sha256=?))`)
+          .bind(key, bytes, done, done, own.length, own, own.length, own, job.id, lease, done - LEASE_TTL_MS,
+            own.length, own, job.research_sha256, job.research_ply_sha256).run());
         if (!result.meta.changes) return await unpublished(key, done);
         // Earlier attempts' leftovers go now; anything this misses stays marked for the cron (C3).
         await collectPublished(env, job.id).catch(error => console.error("Attempt garbage collection failed", job.id, error));
@@ -1055,9 +1108,9 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       // S18a: the capture row is inserted only within the owner's quotas, and each photo only if it was.
       const declared = images.reduce((total, image) => total + image.bytes, 0);
       const [created] = await env.DB.batch([
-        env.DB.prepare(`INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count)
-          SELECT ?2,?1,?3,'uploading',?4,?4,?5 WHERE ${OWNER_ACTIVE} < ?6 AND ${OWNER_STORED} + ?7 <= ?8`)
-          .bind(owner, id, input.name, now, images.length, MAX_ACTIVE_CAPTURES, declared, MAX_OWNER_STORAGE_BYTES),
+        env.DB.prepare(`INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,research_export)
+          SELECT ?2,?1,?3,'uploading',?4,?4,?5,?9 WHERE ${OWNER_ACTIVE} < ?6 AND ${OWNER_STORED} + ?7 <= ?8`)
+          .bind(owner, id, input.name, now, images.length, MAX_ACTIVE_CAPTURES, declared, MAX_OWNER_STORAGE_BYTES, input.researchExport ? 1 : 0),
         ...images.map(image => env.DB.prepare("INSERT INTO images (id,capture_id,name,bytes,mime) SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM captures WHERE id=?)")
           .bind(image.id, id, image.name, image.bytes, image.mime, id)),
       ]);
@@ -1073,6 +1126,11 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       await expireCapture(env.DB, id, now);
       job = await loadOwned();
       if (!job) fail("Capture not found.", 404);
+    }
+    // Owner-only. Even a share with PLY downloads enabled never gets registered photos.
+    if (path.length === 4 && path[3] === "research.zip" && request.method === "GET") {
+      if (job.status !== "ready" || !job.research_export || !job.research_key) fail("No COLMAP package is available.", 404);
+      return objectResponse(env, job.research_key, "application/zip", contentDisposition(job.name, "colmap.zip"));
     }
     if (path.length === 4 && path[3] === "report.json") {
       if (request.method !== "GET") fail("Use GET to download a report.", 405);
@@ -1164,7 +1222,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       // S10: a video capture is complete once its multipart upload completed (and its video still exists).
       // S18a: an `uploading` capture is already counted as active; a `failed` one is resubmitted only
       // within the owner's active-capture quota.
-      const result = await env.DB.prepare(`UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?2,previewing_at=NULL,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,updated_at=?2 WHERE id=?3 AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)
+      const result = await env.DB.prepare(`UPDATE captures SET status='queued',error=NULL,lease=NULL,queued_at=?2,previewing_at=NULL,aligning_at=NULL,training_at=NULL,exporting_at=NULL,failed_at=NULL,alignment_ratio=NULL,extracted_frame_count=NULL,updated_at=?2 WHERE id=?3 AND status IN ('uploading','failed') AND (CASE WHEN source_kind='video' THEN video_uploaded=1 AND video_key IS NOT NULL AND video_upload_id IS NULL ELSE image_count=(SELECT COUNT(*) FROM images WHERE capture_id=captures.id AND uploaded=1) END)
         AND (status='uploading' OR ${OWNER_ACTIVE} < ?4)`)
         .bind(owner, now, id, MAX_ACTIVE_CAPTURES).run();
       if (!result.meta.changes) {

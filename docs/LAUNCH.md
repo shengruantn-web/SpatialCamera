@@ -14,6 +14,7 @@ This runbook covers sandbox releases from 0.4.0 onward and the transition to a l
 - [ ] Run the [release review](#1-release-review) against the integrated candidate. Record the exact commit, environment, CI result, dependency audit result and any skipped checks or gaps.
 - [ ] If deploying a sandbox, record its origin, deployed revision, test accounts and dedicated storage. Verify migrations, sign-in and owner isolation, worker status and cron, then exercise queuing, viewing, revocation and deletion with permitted test data. Record which flows ran against fixtures and which used a real processor.
 - [ ] Record any unverified hosted or hardware checks. A result can describe a software-ready candidate or a verified sandbox using the evidence actually collected. The jobs below can remain deferred while the site is limited to sandbox testing with project test accounts and permitted test inputs.
+- [ ] For a Mac deployment offering research exports, check migration 0010, the pinned processor and the [independent import](plan/lab-pilot.md#check-a-downloaded-package). Exercise a failed package and a retry, confirm the ZIP and PLY match, then revoke the share and delete the disposable capture. A connected ordinary processor can leave export jobs queued.
 
 ## Offline public launch preflight
 

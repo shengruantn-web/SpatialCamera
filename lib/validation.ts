@@ -18,10 +18,11 @@ export function validateName(value: unknown): string {
   return value.trim();
 }
 
-export function validateManifest(value: unknown): { name: string; images: ImageInput[] } {
+export function validateManifest(value: unknown): { name: string; images: ImageInput[]; researchExport: boolean } {
   if (!value || typeof value !== "object") throw new Error("Invalid capture.");
   const input = value as Record<string, unknown>;
   const name = validateName(input.name);
+  if (input.research_export !== undefined && typeof input.research_export !== "boolean") throw new Error("Invalid capture.");
   if (!Array.isArray(input.images) || input.images.length < MIN_IMAGES || input.images.length > MAX_IMAGES) throw new Error(`Choose ${MIN_IMAGES}–${MAX_IMAGES} overlapping photos.`);
   let total = 0;
   const images = input.images.map((image: unknown) => {
@@ -34,7 +35,7 @@ export function validateManifest(value: unknown): { name: string; images: ImageI
     return { name: item.name, bytes: item.bytes, mime: item.mime };
   });
   if (total > MAX_TOTAL_BYTES) throw new Error("Keep the complete capture under 1 GB.");
-  return { name, images };
+  return { name, images, researchExport: input.research_export === true };
 }
 // ---- S10 (ADR-0009): video source ------------------------------------------------------------------
 /**
@@ -59,6 +60,7 @@ export function validateVideoManifest(value: unknown): { name: string; video: Vi
   const input = value as Record<string, unknown>;
   const name = validateName(input.name);
   const video = input.video as VideoInput | undefined;
+  if (input.research_export !== undefined && input.research_export !== false) throw new Error("A COLMAP package requires photos.");
   if (!video || typeof video !== "object" || Array.isArray(video)) throw new Error("Choose one MP4 or MOV video.");
   if (typeof video.name !== "string" || !video.name.length || video.name.length > 255) throw new Error("Invalid video filename.");
   if (typeof video.mime !== "string" || !Object.hasOwn(VIDEO_TYPES, video.mime)) throw new Error("Use an MP4 or MOV video.");
@@ -218,11 +220,14 @@ export function parseSpzHeader(header: Uint8Array, compressedBytes: number) {
   return { version, points, shDegree, rawBytes: raw };
 }
 /** Optional `metrics` in a worker status PATCH. Unknown keys are ignored; known keys are range-checked. */
-export function parseWorkerMetrics(value: unknown): { alignmentRatio: number | null } {
-  if (value === undefined || value === null) return { alignmentRatio: null };
+export function parseWorkerMetrics(value: unknown, video = false) {
+  if (value === undefined || value === null) return { alignmentRatio: null, extractedFrameCount: null };
   if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid worker metrics.");
   const ratio = (value as Record<string, unknown>).alignment_ratio;
-  if (ratio === undefined || ratio === null) return { alignmentRatio: null };
-  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) throw new Error("Invalid worker metrics: alignment_ratio must be a number from 0 to 1.");
-  return { alignmentRatio: ratio };
+  const count = (value as Record<string, unknown>).extracted_frame_count;
+  if (ratio != null && (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0 || ratio > 1)) throw new Error("Invalid worker metrics: alignment_ratio must be a number from 0 to 1.");
+  if (count != null && (!video || typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 200)) {
+    throw new Error("Expected 1–200 selected frames for a video.");
+  }
+  return { alignmentRatio: ratio ?? null, extractedFrameCount: count ?? null };
 }

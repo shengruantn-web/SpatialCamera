@@ -71,6 +71,13 @@
       "when": 1797080899721,
       "tag": "0009_owner_dispatch",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798820098738,
+      "tag": "0010_registered_photos",
+      "breakpoints": true
     }
   ]
 }

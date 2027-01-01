@@ -2,6 +2,10 @@
 
 A Spatial Camera site needs a processor to turn photos into 3D scenes. The processor is a computer with a graphics card (GPU) that runs `gpu-worker/worker.py`. The worker asks the site for the next queued capture, taking turns between accounts and using submission order within each account, downloads its photos, builds the scene, uploads the result and asks for the next one. It connects out to the site, so the computer needs no open ports.
 
+**COLMAP packages require the updated Mac processor.** The Brush worker advertises this capability at startup when `gpu-worker/research_export.py` exists and the installed pycolmap version is exactly 3.13.0. Check with `.local/venv/bin/python -c 'import importlib.metadata as m; print(m.version("pycolmap"))'`. Restart after updating. An incompatible processor can still take ordinary captures. A connected processor indicator alone does not prove package support.
+
+Keep space for a temporary copy of the undistorted sparse model and a ZIP of up to 90 MiB. An export failure leaves the capture retryable and the requested pair unpublished. A smaller photo set needs a new capture. If you hit the owner storage limit, free space before retrying. The package is private and can contain recognizable places. [Verify the files after download](plan/lab-pilot.md#check-a-downloaded-package).
+
 This guide takes one computer from nothing to a processor that starts by itself. You run commands in a terminal, but you do not change any code. Each setup step ends with a way to tell it worked.
 
 The worker deletes a capture's photos and working files from the computer when its job ends. While a job runs, the photos are on the computer's disk.

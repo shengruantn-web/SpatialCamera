@@ -1507,7 +1507,8 @@ class VideoJobTests(unittest.TestCase):
                          [("aligning", "video_frames.py"), ("aligning", "mac_pipeline.py"), ("training", "undistorted")])
         self.assertEqual(self.stages[0][2].get("timeout"), 3600)
         training = [body for body in self.patches if body["status"] == "training"]
-        self.assertEqual(training, [{"status": "training", "error": None, "metrics": {"alignment_ratio": 0.8}}])
+        self.assertEqual(training, [{"status": "training", "error": None,
+                                     "metrics": {"alignment_ratio": 0.8, "extracted_frame_count": 10}}])
         self.assertIn("Completed capture", self.output.getvalue())
         self.assertFalse((self.root / "job").exists())
 
@@ -1529,6 +1530,7 @@ class VideoJobTests(unittest.TestCase):
         self.process(frames=20, registered=11)  # 11 < 60% of 20
         self.assertEqual(self.patches[-1]["status"], "failed")
         self.assertIn("Too few photos could be aligned", self.patches[-1]["error"])
+        self.assertEqual(self.patches[-1]["metrics"], {"extracted_frame_count": 20})
 
     def test_download_streams_to_a_file_and_checks_the_size(self):
         body = b"v" * (3 * 1024 * 1024 + 5)
@@ -1603,7 +1605,7 @@ class PreviewTests(unittest.TestCase):
                     raise urllib.error.HTTPError(request.full_url, code, "rejected", {}, io.BytesIO())
         return io.BytesIO(b"{}")
 
-    def stage(self, fail_preview=None):
+    def stage(self, fail_preview=None, fail_export=False):
         def run(command, log_path, stage, lost, **kwargs):
             base = log_path.parent
             self.stages.append((stage, Path(command[1]).name, base.name, kwargs))
@@ -1624,6 +1626,14 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(len(list((base / "photos").iterdir())), 30)
                 (base / "dataset").mkdir()
                 (base / "dataset/alignment.json").write_text(json.dumps({"registered": 27}))
+            elif stage == "exporting":
+                self.assertEqual(Path(command[1]).name, "research_export.py")
+                self.assertEqual(Path(command[2]), base / "dataset")
+                self.export_input = json.loads(Path(command[3]).read_text())
+                self.assertEqual(Path(command[4]), base / "export/result.ply")
+                if fail_export:
+                    raise RuntimeError("export failed")
+                Path(command[5]).write_bytes(b"test ZIP")
             else:
                 (base / "export/result.ply").write_bytes(ply_bytes())
         return run
@@ -1699,16 +1709,62 @@ class PreviewTests(unittest.TestCase):
                          ["frame_00000.jpg", "frame_00003.jpg", "frame_00006.jpg", "frame_00009.jpg"])
         self.assertTrue((self.root / "some/frame_00003.jpg").is_symlink())
 
-    def test_claim_asks_for_a_preview_only_when_enabled(self):
+    def test_claim_asks_for_a_preview_only_when_enabled_and_advertises_mac_export(self):
         bodies = []
         def urlopen(request, timeout):
             bodies.append(json.loads(request.data))
             return io.BytesIO(b'{"job": null}')
-        with mock.patch.object(worker, "urlopen", side_effect=urlopen):
+        with mock.patch.object(worker, "urlopen", side_effect=urlopen), \
+                mock.patch.object(worker.importlib.metadata, "version", return_value="3.13.0"):
             self.client.serve(once=True)
             self.client.preview = "off"
             self.client.serve(once=True)
-        self.assertEqual(bodies, [{"preview": True}, {}])
+            self.client.backend = "nerfstudio"
+            self.client.serve(once=True)
+        self.assertEqual(bodies, [{"preview": True, "research_export": True}, {"research_export": True}, {}])
+
+    def test_unverified_pycolmap_or_missing_exporter_only_claims_ordinary_jobs(self):
+        self.client.preview = "off"
+        with mock.patch.object(self.client, "request", return_value={"job": None}) as claim:
+            for version in ("3.12.0", "3.13.0rc1", "3.14.0", ""):
+                with mock.patch.object(worker.importlib.metadata, "version", return_value=version):
+                    self.client.serve(once=True)
+                    claim.assert_called_with("claim", "POST", {})
+            with mock.patch.object(worker.importlib.metadata, "version", side_effect=ValueError("no metadata")):
+                self.client.serve(once=True)
+                claim.assert_called_with("claim", "POST", {})
+            with mock.patch.object(worker.importlib.metadata, "version", return_value="3.13.0"), \
+                    mock.patch.object(worker, "RESEARCH_EXPORTER", self.root / "missing.py"):
+                self.client.serve(once=True)
+                claim.assert_called_with("claim", "POST", {})
+
+    def test_requested_export_follows_full_training_before_publish_and_excludes_free_text(self):
+        self.job["research_export"] = True
+        self.process()
+        self.assertEqual([name for name, _ in self.puts], ["preview.spz", "result.spz", "research.zip", "result"])
+        self.assertEqual(self.puts[-2][1], b"test ZIP")
+        self.assertEqual(self.export_input, {
+            "capture_id": "capture", "iterations": 7000, "max_resolution": 1200, "max_splats": 300000,
+            "images": [{"id": i, "mime": "image/jpeg"} for i in range(30)],
+        })
+        self.assertFalse((self.root / "job").exists())
+
+    def test_requested_export_failure_never_publishes_a_partial_result(self):
+        self.job["research_export"] = True
+        self.process(fail_export=True)
+        self.assertNotIn("result", [name for name, _ in self.puts])
+        self.assertEqual(self.patches[-1]["status"], "failed")
+        self.assertIn("COLMAP", self.patches[-1]["error"])
+        self.assertFalse((self.root / "job").exists())
+
+    def test_misrouted_video_export_is_rejected_before_download(self):
+        self.job.update(research_export=True, source_kind="video")
+        with mock.patch.object(self.client, "extract_frames") as extract:
+            self.process()
+            extract.assert_not_called()
+        self.assertEqual(self.patches[-1]["status"], "failed")
+        self.assertIn("photos", self.patches[-1]["error"])
+        self.assertFalse(self.puts)
 
     def test_a_preview_put_is_retried_twice_while_still_previewing_then_skipped(self):
         self.process(preview_put_code=503)

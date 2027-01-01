@@ -3,6 +3,7 @@ export type Capture = {
   id: string; name: string; status: CaptureStatus;
   created_at: number; updated_at: number; image_count: number; uploaded_count: number;
   error: string | null; result_bytes: number | null;
+  research_export?: 0 | 1; research_bytes?: number | null;
   // Size of the SPZ the viewer loads; null when only the PLY was delivered (it then loads the PLY).
   spz_bytes?: number | null;
   // S12 (ADR-0007): size of the coarse LOD shown first while the scene downloads; null when there is none.

@@ -1,6 +1,7 @@
 """Pull-based Gaussian-splat worker: CUDA/Nerfstudio or Apple Silicon/Brush."""
 import argparse
 import fcntl
+import hashlib
 import http.client
 import importlib.metadata
 import importlib.util
@@ -37,6 +38,8 @@ PREVIEW_SPLATS = 200000
 PREVIEW_STAGE_TIMEOUT = 900  # per preview step; a slower preview is skipped, never waited on
 # S13 (PRD R3.6, spec §7.14): matches the API's MAX_CHECKPOINT_BYTES and checkpoint.MAX_ARCHIVE_BYTES.
 MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024
+RESEARCH_EXPORTER = Path(__file__).resolve().with_name("research_export.py")
+RESEARCH_PYCOLMAP = "3.13.0"  # Binary model version supported by scripts/verify-research.py.
 # S18b (F9): a job's working directory is tempdir/spatial-capture-<random>. The job holds an exclusive
 # flock on JOB_LOCK inside it for its whole life, so a worker starting up can tell a directory left by a
 # dead worker (SIGKILL, power loss) from a live one's, whatever process or PID namespace runs either.
@@ -501,7 +504,8 @@ class Worker:
 
     def upload_result(self, job_id, lease, path, lease_lost, *, endpoint="result", retry_delays=None,
                       probe_status="exporting", headers=None):
-        label = {"result": "Result", "preview.spz": "Preview", "result.lod.spz": "LOD", "checkpoint": "Checkpoint"}.get(endpoint, "SPZ")
+        label = {"result": "Result", "preview.spz": "Preview", "result.lod.spz": "LOD",
+                 "checkpoint": "Checkpoint", "research.zip": "COLMAP package"}.get(endpoint, "SPZ")
         # Only some uploads describe themselves in headers (S13); the others keep request()'s plain signature.
         extra = {"headers": headers} if headers else {}
         retry_delays = self.retry_delays if retry_delays is None else tuple(retry_delays)
@@ -525,6 +529,8 @@ class Worker:
             except urllib.error.HTTPError as exc:
                 code = exc.code
                 exc.close()
+                if code == 413 and endpoint == "research.zip":
+                    raise RuntimeError("The COLMAP package exceeds the storage limit. Free space before retrying.") from exc
                 if code in (401, 403, 409):
                     lease_lost.set()
                     raise RuntimeError(f"{label} upload aborted: HTTP {code}; authorization or processing lease lost.") from exc
@@ -555,6 +561,31 @@ class Worker:
             delay = retry_delays[attempt - 1]
             print(f"{label} upload failed ({detail}); retrying in {delay:g}s.", flush=True)
             lease_lost.wait(delay)
+
+    def upload_research(self, job, dataset, ply, run, lease_lost):
+        """Only on explicit request. The full-resolution Brush dataset is still available at export.
+        Keep pycolmap (and its signal handlers) in a separate, lease-bounded process."""
+        root = dataset.parent
+        inputs, archive = root / "research-inputs.json", root / "research.zip"
+        inputs.write_text(json.dumps({
+            "capture_id": job["id"], "iterations": self.iterations, "max_resolution": self.max_resolution,
+            "max_splats": self.max_splats,
+            "images": [{"id": item["id"], "mime": item["mime"]} for item in job["images"]],
+        }))
+        try:
+            run([sys.executable, str(RESEARCH_EXPORTER), str(dataset),
+                 str(inputs), str(ply), str(archive)], root / "research.log", timeout=600)
+        except RuntimeError as exc:
+            if lease_lost.is_set():
+                raise
+            raise RuntimeError("Could not build the COLMAP package. Ask the processor operator to check the "
+                               "alignment and the 90 MiB limit, or start a smaller photo capture.") from exc
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+        self.upload_result(job["id"], job["lease"], archive, lease_lost, endpoint="research.zip",
+                           headers={"X-Research-SHA256": digest.hexdigest()})
 
     @staticmethod
     def select_preview_frames(photos, destination, count):
@@ -814,6 +845,8 @@ class Worker:
             payload = {"status": value, "error": error}
             if registered is not None and frame_count:
                 payload["metrics"] = {"alignment_ratio": registered / frame_count}
+            if video and frame_count and (registered is not None or value == "failed"):
+                payload.setdefault("metrics", {})["extracted_frame_count"] = frame_count
             with lock:
                 self.request(f"{job_id}/status", "PATCH", payload, lease)
                 stage = value
@@ -848,6 +881,9 @@ class Worker:
         thread.start()
         try:
             try:
+                research = job.get("research_export") is True
+                if research and (video or self.backend != "brush"):
+                    raise RuntimeError("The COLMAP package requires photos and a Mac processor running Brush.")
                 directory = tempfile.mkdtemp(prefix=JOB_DIR_PREFIX)
                 root = Path(directory).resolve()
                 job_lock = lock_job_dir(root)
@@ -945,7 +981,6 @@ class Worker:
                 if results[0].stat().st_size > 90 * 1024 * 1024:
                     raise RuntimeError("This splat exceeds the prototype's 90 MB delivery limit. Try a smaller scene.")
                 validate_ply(results[0])
-                validated_result = results[0]
                 # LOD and SPZ first: the PLY PUT publishes the capture and attaches this attempt's LOD and SPZ.
                 spz_path = self.convert_spz(job_id, results[0], root / "result.spz")
                 lod_path = self.convert_lod(job_id, results[0], root / "result.lod.spz")  # S12
@@ -953,6 +988,9 @@ class Worker:
                     self.upload_lod(job_id, lease, lod_path, lease_lost)
                 if spz_path is not None:
                     self.upload_spz(job_id, lease, spz_path, lease_lost)
+                if research:
+                    self.upload_research(job, dataset, results[0], run, lease_lost)
+                validated_result = results[0]
                 self.upload_result(job_id, lease, results[0], lease_lost)
                 uploaded = True
                 print(f"Completed capture {job_id}", flush=True)
@@ -992,13 +1030,27 @@ class Worker:
         finally:
             stop.set()
 
+    def supports_research_export(self):
+        """Use package metadata without importing native pycolmap into the lease supervisor."""
+        if self.backend != "brush" or not RESEARCH_EXPORTER.is_file():
+            return False
+        try:
+            return importlib.metadata.version("pycolmap") == RESEARCH_PYCOLMAP
+        except Exception:  # Unknown or broken package metadata still permits normal captures.
+            return False
+
     def serve(self, once=False):
         sweep_abandoned_job_dirs(tempfile.gettempdir())
+        capabilities = {"preview": True} if self.preview == "fast" else {}
+        if self.supports_research_export():
+            capabilities["research_export"] = True
+        elif self.backend == "brush":
+            print(f"COLMAP packages disabled. Install pycolmap {RESEARCH_PYCOLMAP} and research_export.py.", flush=True)
         print(f"Worker started ({self.backend}). Waiting for queued captures.", flush=True)
         while True:
             try:
                 self.prune_recovery()  # S18b (F9)
-                result = self.request("claim", "POST", {"preview": True} if self.preview == "fast" else {})
+                result = self.request("claim", "POST", capabilities)
                 if result.get("job"):
                     print(f"Claimed capture {result['job']['id']}", flush=True)
                     self.process(result["job"])

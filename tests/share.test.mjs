@@ -325,7 +325,7 @@ test('the scene is the SPZ (or the PLY only without one), revalidated by ETag; p
   assert.equal((await cached.arrayBuffer()).byteLength, 0);
 
   // Nothing else is reachable through a link: not the photos, not the PLY by key, not owner routes.
-  for (const path of [`/s/${token}/report.json`, `/s/${token}/images`, `/s/${token}/images/${id}-img`, `/s/${token}/result.ply`, `/s/${token}/scene/x`, `/s/${token}/download`, `/s/${token}/embed/x`, `/s/${token}.rsc`, `/s/${token}/info.json`]) {
+  for (const path of [`/s/${token}/research.zip`, `/s/${token}/report.json`, `/s/${token}/images`, `/s/${token}/images/${id}-img`, `/s/${token}/result.ply`, `/s/${token}/scene/x`, `/s/${token}/download`, `/s/${token}/embed/x`, `/s/${token}.rsc`, `/s/${token}/info.json`]) {
     const response = await pub(path);
     assert.equal(response.status, 404, path);
     const body = Buffer.from(await response.arrayBuffer());

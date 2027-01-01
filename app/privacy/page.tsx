@@ -16,10 +16,11 @@ export default function PrivacyPage() {
 
     <h2>What the site keeps</h2>
     <ul>
-      <li>For each capture, its name, your email address, its status, when it reached each processing stage, how many photos it has, how well they aligned, and any processing error.</li>
+      <li>For each capture, its name, your email address, its status, when it reached each processing stage, how many photos or selected video frames it has when measured, how well they aligned, and any processing error.</li>
       <li>Your account’s most recent turn in the processing queue.</li>
       <li>The photos or video you upload, with each photo’s file name, size and type and the video’s size and type.</li>
       <li>What the site makes from them. That is the 3D scene as PLY and SPZ files, a coarse copy that loads first, a quick preview while the scene is built, and the camera positions and sparse 3D points found while aligning your photos.</li>
+      <li>If you request a COLMAP package, an additional copy of the aligned photos, estimated camera poses, a sparse 3D model and file checksums. The package follows the capture’s retention and deletion rules.</li>
       <li>For each share link, a one-way hash of the link rather than the link itself, when it was made and revoked, how many times it was opened, and whether it allows downloads.</li>
     </ul>
     <p>Your capture statistics are worked out from these records when you open them.</p>
@@ -33,7 +34,7 @@ export default function PrivacyPage() {
 
     <h2>Who can see it</h2>
     <p>In the Studio, your captures are visible only to your signed-in account. The site’s operator can access uploaded photos and videos and generated scenes through the Cloudflare account and the GPU machines. <Owner>staff access policy</Owner></p>
-    <p>You can make a share link for a finished capture. Anyone who has the link can see the capture’s name and its 3D scene, and can download the PLY file if you allow downloads. They cannot see your photos, your video, your email address or your other captures. You can revoke a link at any time, and deleting the capture ends all its links. Copies someone already downloaded stay with them.</p>
+    <p>You can make a share link for a finished capture. Anyone who has the link can see the capture’s name and its 3D scene, and can download the PLY file if you allow downloads. They cannot see your photos, your video, your capture report, your COLMAP package, your email address or your other captures. You can revoke a link at any time, and deleting the capture ends all its links. Copies someone already downloaded stay with them.</p>
 
     <h2>Visitors to a share link</h2>
     <p>Someone opening a share link does not sign in. The site counts each time a share page or embed is opened, without telling visitors apart, and skips known bots and link previews. The visitor’s IP address is used to limit how many requests one client can make in a minute. It is counted by Cloudflare’s rate limiter or in the site’s memory, and is never written to the database or file storage.</p>

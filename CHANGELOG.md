@@ -2,6 +2,13 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.6.0 — 2027-01-01 — Registered photos and cameras (S27)
+
+- Choose **Include registered photos and cameras** for a new photo capture. The owner can download a private COLMAP ZIP alongside the matching PLY and use the [offline reader](docs/plan/lab-pilot.md#check-a-downloaded-package). Camera poses are estimates. Metric scale and alignment to the PLY remain unverified.
+- The report includes file checksums for that pair. Updated processors also report the selected video frame count when available. Video research exports remain out of scope.
+- Fixed a race where a slow upload lookup could overwrite a different selection after changing captures.
+- **Upgrade in order.** Apply `0010_registered_photos.sql`, deploy the API and Studio, then update the Mac processor to the matching source and pinned dependencies. Existing captures default to no package. Older processors continue taking ordinary jobs. Keep package-aware claim and cleanup code when rolling back. [Upgrade and rollback](docs/DEPLOY.md#roll-back-a-bad-deploy)
+
 ## 0.5.0 — 2027-01-01 — Owner capture reports (S26)
 
 - Open a ready or failed capture to see measured alignment and elapsed time when available. **Download capture report** saves a private JSON record of the current attempt. Save it before a retry. See the [v1 contract](docs/specs/capture-pipeline.md#719-owner-capture-report-s26).

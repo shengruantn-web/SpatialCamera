@@ -35,6 +35,14 @@ export const captures = sqliteTable("captures", {
   failedAt: integer("failed_at"),
   // Fraction of frames registered by alignment (0..1), reported by the worker.
   alignmentRatio: real("alignment_ratio"),
+  // S27: observed number of selected video frames sent to alignment. Null on older workers and photos.
+  extractedFrameCount: integer("extracted_frame_count"),
+  // Immutable owner request for a photo-only COLMAP package. Its attempt files publish with the PLY.
+  researchExport: integer("research_export").notNull().default(0),
+  researchKey: text("research_key"),
+  researchBytes: integer("research_bytes"),
+  researchPlySha256: text("research_ply_sha256"),
+  researchSha256: text("research_sha256"),
   // S10 (ADR-0009): 'photos' (image_count images rows) or 'video' (one MP4/MOV; frames are extracted by
   // the GPU worker, so image_count stays 0 and there are no images rows).
   sourceKind: text("source_kind").notNull().default("photos"),

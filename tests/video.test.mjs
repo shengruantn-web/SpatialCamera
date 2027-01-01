@@ -245,13 +245,20 @@ test('a video job: claim hands the worker the video, publish deletes it, inputs 
   assert.equal(download.status, 200);
   assert.equal(download.headers.get('content-type'), 'video/quicktime');
   assert.deepEqual(Buffer.from(await download.arrayBuffer()), file);
-  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'training', metrics: { alignment_ratio: 0.9 } }, job.lease)).status, 200);
+  for (const count of [0, -1, 3.1, 201, '100', true]) {
+    assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'training', metrics: { extracted_frame_count: count } }, job.lease)).status, 400);
+  }
+  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'training', metrics: { alignment_ratio: 0.9, extracted_frame_count: 100 } }, job.lease)).status, 200);
   assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'exporting' }, job.lease)).status, 200);
   assert.equal((await listKeys(`${id}/video/`)).length, 1, 'kept until the result is published');
   assert.equal((await worker(`${id}/result`, 'PUT', splat(), job.lease)).status, 200);
 
   const capture = await detail(id);
   assert.equal(capture.status, 'ready');
+  const report = await (await request(`captures/${id}/report.json`)).json();
+  assert.equal(report.extracted_frame_count, 100);
+  assert.equal(report.declared_photo_count, null);
+  assert.equal(report.alignment_ratio, 0.9);
   assert.deepEqual(await listKeys(`${id}/video/`), [], 'the inline collection after publish deleted the video');
   assert.equal(capture.video_stored, 0);
   assert.equal((await row(id)).video_key, null);
@@ -268,13 +275,16 @@ test('a failed video job keeps its video for the retry', async () => {
   const checkpoint = gzipSync(Buffer.from('frames checkpoint'.padEnd(300, '.')));
   assert.equal((await request(`worker/${id}/checkpoint`, 'PUT', checkpoint, { authorization: `Bearer ${token}`, 'x-job-lease': job.lease,
     'x-checkpoint-backend': 'brush', 'x-checkpoint-version': 'mac-colmap-1@1600', 'x-checkpoint-inputs': '0f'.repeat(32) })).status, 200);
-  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'failed', error: 'test failure' }, job.lease)).status, 200);
+  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'failed', error: 'test failure', metrics: { extracted_frame_count: 50 } }, job.lease)).status, 200);
+  const report = async () => (await (await request(`captures/${id}/report.json`)).json());
+  assert.equal((await report()).extracted_frame_count, 50);
   assert.equal((await listKeys(`${id}/video/`)).length, 1);
   const retry = await claimed(id);
   assert.notEqual(retry.lease, job.lease);
   assert.deepEqual(retry.checkpoint, { backend: 'brush', version: 'mac-colmap-1@1600', inputs: '0f'.repeat(32), bytes: checkpoint.length });
   assert.deepEqual(Buffer.from(await (await worker(`${id}/video`, 'GET', undefined, retry.lease)).arrayBuffer()), file);
   await publish(retry);
+  assert.equal((await report()).extracted_frame_count, null);
   assert.deepEqual(await listKeys(`${id}/video/`), []);
   assert.equal((await listKeys(`${id}/checkpoints/`)).length, 1, 'S13: the video collection keeps the checkpoint');
   assert.equal((await request(`captures/${id}`, 'DELETE')).status, 200);

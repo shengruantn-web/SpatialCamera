@@ -22,7 +22,7 @@ import BrandMark from "./Brand"; // S21 accessible brand
 const sample: SceneSource = { url: "https://sparkjs.dev/assets/splats/butterfly.spz", name: "The butterfly", sample: true };
 type Selected = { file: File; url: string };
 type ManifestImage = { id: string; name: string; bytes: number; mime: string; uploaded?: number };
-const formatBytes = (n: number) => n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+const formatBytes = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api/${path}`, { redirect: "manual", ...init });
   if (isSignedOut(response)) throw Object.assign(new Error("You’re signed out. Sign in to see your captures."), { signedOut: true }); // S22
@@ -33,7 +33,12 @@ async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
 export default function Studio() {
   const [tab, setTab] = useState<"studio" | "library">("studio");
   const [guide, setGuide] = useState(false);
-  const [files, setFiles] = useState<Selected[]>([]);
+  const [files, updateFiles] = useState<Selected[]>([]);
+  const [researchRequested, setResearchRequested] = useState(false);
+  function setFiles(next: Parameters<typeof updateFiles>[0]) {
+    setResearchRequested(false);
+    updateFiles(next);
+  }
   const filesRef = useRef<Selected[]>([]);
   const [name, setName] = useState("");
   const [dragging, setDragging] = useState(false);
@@ -45,7 +50,10 @@ export default function Studio() {
   const [captures, setCaptures] = useState<Capture[]>([]);
   const [processor, setProcessor] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [resume, setResume] = useState<{ id: string; images: ManifestImage[] } | null>(null);
+  const [resume, setResume] = useState<{ id: string; research: boolean } | null>(null);
+  // Keep the immutable choice with the manifest. The library poll can omit an older upload.
+  const [opening, setOpening] = useState<Capture | null>(null);
+  const detailAbort = useRef<AbortController | null>(null);
   const [source, setSource] = useState<SceneSource>(sample);
   const [videoMode, setVideoMode] = useState(false); // S10
   const prep = useCapturePrep(files); // S6 capture prep: HEIC conversion + warn-only checks
@@ -102,7 +110,10 @@ export default function Studio() {
     wake.current();
     return () => { poller.stop(); document.removeEventListener("visibilitychange", onVisible); wake.current = () => {}; };
   }, [refresh]);
-  useEffect(() => () => uploadAbort.current?.abort(new DOMException("Upload cancelled.", "AbortError")), []);
+  useEffect(() => () => {
+    detailAbort.current?.abort();
+    uploadAbort.current?.abort(new DOMException("Upload cancelled.", "AbortError"));
+  }, []);
   useEffect(() => { filesRef.current = files; }, [files]);
   useEffect(() => () => filesRef.current.forEach(item => URL.revokeObjectURL(item.url)), []);
   useEffect(() => { if (guide) guideRef.current?.showModal(); else guideRef.current?.close(); }, [guide]);
@@ -168,7 +179,7 @@ export default function Studio() {
       }
       if (ticket.signal.aborted) { accepted.forEach(item => URL.revokeObjectURL(item.url)); return; }
       // Dedupe again against the state React actually holds (covers anything added since the last read).
-      setFiles(current => { const have = new Set(current.map(x => keyOf(x.file))); return [...current, ...accepted.filter(x => !have.has(keyOf(x.file)))]; });
+      if (accepted.length) setFiles(current => { const have = new Set(current.map(x => keyOf(x.file))); return [...current, ...accepted.filter(x => !have.has(keyOf(x.file)))]; });
       setError([...new Set(errors)].join(" "));
     } finally { ticket.end(); }
     // ── end S6
@@ -176,23 +187,29 @@ export default function Studio() {
   function clear() {
     // Leaving an upload cancels it: its requests, retries and waits stop, and it changes no more state.
     // Photos already stored stay; reopening the capture from the library resumes it.
+    detailAbort.current?.abort(); detailAbort.current = null; setOpening(null);
     uploadAbort.current?.abort(new DOMException("Upload cancelled.", "AbortError")); uploadAbort.current = null;
     prep.reset(); // S6: cancel conversions/checks in flight
     files.forEach(item => URL.revokeObjectURL(item.url));
     setFiles([]); setName(""); setError(""); setResume(null); setActiveId(null); setProgress(0); setBusy(false); setVideoMode(false);
   }
   async function upload() {
-    if (!name.trim() || files.length < MIN_IMAGES || busy) return;
+    if (!name.trim() || files.length < MIN_IMAGES || busy || opening) return;
+    if (resume && resume.id !== activeId) { setError("Reopen this upload from My captures."); return; }
     const controller = new AbortController();
     const { signal } = controller;
     uploadAbort.current = controller;
     setBusy(true); setError(""); setProgress(0);
     try {
-      const manifest = resume ?? await api<{ id: string; images: ManifestImage[] }>("captures", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, images: files.map(({ file }) => ({ name: file.name, bytes: file.size, mime: file.type })) }), signal });
+      const research = resume?.research ?? researchRequested;
+      const manifest = resume ?? await api<{ id: string }>("captures", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, ...(research && { research_export: true }), images: files.map(({ file }) => ({ name: file.name, bytes: file.size, mime: file.type })) }), signal });
       signal.throwIfAborted();
-      setResume(manifest); setActiveId(manifest.id);
-      const latest = await api<{ images: ManifestImage[] }>(`captures/${manifest.id}`, { signal });
+      setResume({ id: manifest.id, research }); setActiveId(manifest.id);
+      const latest = await api<{ capture: Capture; images: ManifestImage[] }>(`captures/${manifest.id}`, { signal });
       signal.throwIfAborted();
+      if (latest.capture.id !== manifest.id || latest.capture.status !== "uploading" || (latest.capture.research_export === 1) !== research) {
+        throw new Error("This upload no longer matches your selection. Reopen it from My captures.");
+      }
       // Progress counts bytes of photos the server has confirmed, so it never runs ahead of storage.
       const total = latest.images.reduce((sum, image) => sum + image.bytes, 0) || 1;
       let done = latest.images.reduce((sum, image) => sum + (image.uploaded ? image.bytes : 0), 0);
@@ -224,8 +241,23 @@ export default function Studio() {
     const viewable = capture.status === "ready" || (!!capture.preview_bytes && processingStatuses.includes(capture.status));
     requestAnimationFrame(() => (viewable ? previewRef : panelRef).current?.scrollIntoView({ block: "nearest" }));
     if (capture.status === "uploading" && capture.source_kind !== "video") { // S10: a video capture resumes in VideoUpload
-      try { const detail = await api<{ images: ManifestImage[] }>(`captures/${capture.id}`); setResume({ id: capture.id, images: detail.images }); setName(capture.name); }
-      catch (e) { setError((e as Error).message); }
+      const controller = new AbortController();
+      detailAbort.current = controller;
+      setOpening(capture);
+      try {
+        const { capture: current } = await api<{ capture: Capture }>(`captures/${capture.id}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (current.id !== capture.id || current.status !== "uploading" || current.source_kind === "video") {
+          throw new Error("This upload has changed. Reopen it from My captures.");
+        }
+        setResume({ id: current.id, research: current.research_export === 1 });
+        setName(current.name);
+        setOpening(null);
+      } catch (e) {
+        if (!controller.signal.aborted) setError((e as Error).message);
+      } finally {
+        if (detailAbort.current === controller) detailAbort.current = null;
+      }
     }
   }
   async function retry() {
@@ -334,13 +366,13 @@ export default function Studio() {
         ? <a href="/">Sign in</a> : <button onClick={() => wake.current()}>Try again</button>}</div>}
       {tab === "studio" ? <div className="studio-grid">
         <section className="capture-panel" aria-label="Create a capture" ref={panelRef}>
-          <div className="panel-heading"><span className="step-number">01</span><h2>{processing ? "Your capture" : resume || (videoResume && !videoMode) ? "Resume your upload" : videoMode ? "Start with a video" : "Start with your photos"}</h2>{(files.length > 0 || active) && !busy && <button className="icon-button" aria-label="Start a new capture" title="Start a new capture" onClick={clear}><Plus size={18} /></button>}</div>
+          <div className="panel-heading"><span className="step-number">01</span><h2>{processing ? "Your capture" : opening || resume || (videoResume && !videoMode) ? "Resume your upload" : videoMode ? "Start with a video" : "Start with your photos"}</h2>{(files.length > 0 || active || opening || resume) && !busy && <button className="icon-button" aria-label="Start a new capture" title="Start a new capture" onClick={clear}><Plus size={18} /></button>}</div>
           {processing ? <div className="job-panel">
             <div className={`job-symbol ${active.status === "ready" ? "success" : ""}`}>{active.status === "ready" ? <Check size={28} /> : active.status === "failed" ? <AlertCircle size={28} /> : <Layers size={28} />}</div>
             <h3>{active.name}</h3><p>{sourceLabel(active)} · {statusLabels[active.status]}</p>
             {active.status === "failed" ? <div className="notice error">{active.error}</div> : <ol className="stage-list">{stagesFor(active).map((stage, i, stages) => {
               const current = stages.indexOf(active.status);
-              return <li key={stage} className={i < current ? "complete" : i === current ? "current" : ""}><span>{i < current || active.status === "ready" ? <Check size={12} /> : i + 1}</span><div>{statusLabels[stage]}{stage === "queued" && current === 0 && <small>{processor ? "Your capture is in the queue. The processor takes turns between accounts with captures waiting." : "Saved and waiting. No processor is connected right now. Processing starts on its own when this site’s operator connects one. You can close this page."}</small>}</div></li>;
+              return <li key={stage} className={i < current ? "complete" : i === current ? "current" : ""}><span>{i < current || active.status === "ready" ? <Check size={12} /> : i + 1}</span><div>{statusLabels[stage]}{stage === "queued" && current === 0 && <small>{active.research_export === 1 ? "Waiting for a Mac processor with COLMAP export enabled. You can close this page." : processor ? "Your capture is in the queue. The processor takes turns between accounts with captures waiting." : "Saved and waiting. No processor is connected right now. Processing starts on its own when this site’s operator connects one. You can close this page."}</small>}</div></li>;
             })}</ol>}
             {error && <div className="notice error" role="alert">{error}</div>}
             {(active.status === "ready" || active.status === "failed") && <CaptureReport key={active.id} capture={active} onSignedOut={() => {
@@ -349,8 +381,17 @@ export default function Studio() {
             {active.status === "failed" && <button className="primary" onClick={retry}><RotateCcw size={16} /> Retry reconstruction</button>}
             {active.status === "ready" && <a className="primary" href={`/api/captures/${active.id}/result.ply?download`}><Download size={16} /> Download PLY{active.result_bytes ? ` · ${formatBytes(active.result_bytes)}` : ""}</a>}
             {active.status === "ready" && <p className="privacy-note">PLY is the full-detail file, which other splat viewers and editors can open.{active.spz_bytes ? ` This page shows a ${formatBytes(active.spz_bytes)} compressed copy (SPZ) that loads faster.` : ""}</p>}
+            {active.status === "ready" && active.source_kind !== "video" && active.research_export === 1 && (active.research_bytes ?? 0) > 0 &&
+              <a className="secondary-button research-download" href={`/api/captures/${active.id}/research.zip`} download>
+                <Download size={16} aria-hidden="true" /> Download COLMAP package · {formatBytes(active.research_bytes!)}
+              </a>}
             {active.status === "ready" && <SharePanel key={active.id} captureId={active.id} name={active.name} hasSpz={hasSpz} /> /* S8 share links */}
             <button className="text-button" onClick={clear}>Start another capture <ArrowRight size={15} /></button>
+          </div> : opening ? <div className="job-panel">
+            <h3>{opening.name}</h3>
+            {error ? <><p className="notice error" role="alert">{error}</p>
+              <button className="secondary-button" onClick={() => void openCapture(opening)}>Try again</button></>
+              : <p role="status">Opening your upload…</p>}
           </div> : videoMode || videoResume ? <VideoPanel videoMode={videoMode} capture={videoResume} disabled={!!serverError} onCreated={id => { setActiveId(id); wake.current(); }} onSubmitted={id => { setActiveId(id); wake.current(); }} onCancel={() => setVideoMode(false)} /> /* S10 */ : <>
             <p className="panel-description">One place, from different angles.<br />We’ll put the pieces together.</p>
             {resume && <div className="notice">Reselect the original photos. Uploaded files will be skipped.</div>}
@@ -360,6 +401,13 @@ export default function Studio() {
             {files.length > 0 && <div className="selected-files"><div className="file-summary"><span>{files.length} photos <span>· {formatBytes(totalBytes)}</span></span><button disabled={busy} onClick={() => { prep.reset() /* S6 */; files.forEach(item => URL.revokeObjectURL(item.url)); setFiles([]); }}>Clear</button></div><div className="thumbnails">{files.slice(0, 8).map((item, i) => <div key={item.url}><img src={item.url} alt={item.file.name} /><button aria-label={`Remove ${item.file.name}`} disabled={busy || !!resume} onClick={() => { URL.revokeObjectURL(item.url); setFiles(current => current.filter(x => x !== item)) /* S6: functional, so a concurrent add is kept */; }}><X size={11} /></button>{i === 7 && files.length > 8 && <span className="extra-count">+{files.length - 8}</span>}</div>)}</div>{files.length < MIN_IMAGES && <small className="validation-hint">Add {MIN_IMAGES - files.length} more photos to get started.</small>}</div>}
             {/* S6 capture prep: conversion progress + warn-only checks */}
             <PrepWarnings prep={prep} files={files} minImages={MIN_IMAGES} disabled={busy || !!resume} onRemove={remove => { const gone = new Set(remove); files.forEach(item => { if (gone.has(item.file)) URL.revokeObjectURL(item.url); }); setFiles(current => current.filter(item => !gone.has(item.file))); }} />
+            {files.length > 0 && !resume && !active && <div className="research-option">
+              <label><input type="checkbox" checked={researchRequested} disabled={busy || prep.converting}
+                aria-describedby="research-details" onChange={e => setResearchRequested(e.target.checked)} />
+                Include registered photos and cameras</label>
+              <p id="research-details">Save a private COLMAP ZIP of aligned photos and estimated camera poses. Choose this only with permission to keep these photos. Requires a compatible Mac processor. If the ZIP exceeds 90 MiB, the capture fails.</p>
+            </div>}
+            {resume?.research && <p className="privacy-note">This capture includes registered photos and cameras in a private COLMAP package.</p>}
             <label className="field-label" htmlFor="capture-name">Name your capture <span>Something to remember it by</span></label><input id="capture-name" className="name-input" placeholder="e.g. A quiet corner of home" maxLength={80} value={name} disabled={busy || !!resume} onChange={e => setName(e.target.value)} />
             {error && <div className="notice error" role="alert"><AlertCircle size={16} />{error}</div>}
             <button className="primary" disabled={busy || prep.converting || files.length < MIN_IMAGES || !name.trim() || !!serverError} onClick={upload}>{busy ? <><LoaderCircle size={16} className="spin" /> Uploading photos · {progress}%</> : <><Box size={17} />{resume ? "Resume & create splat" : "Create 3D splat"}<ArrowRight size={17} /></>}</button>
@@ -370,7 +418,7 @@ export default function Studio() {
           <div className="processor-note"><span className={`status-dot ${processor ? "online" : ""}`} /><div>{processor ? "Processor connected" : "Processor not connected"}<small>The processor is a computer with a graphics card (GPU), run by this site’s operator. It turns photos into 3D scenes.{processor ? "" : " You can upload now. Processing starts when the operator connects it."}</small></div></div>
         </section>
         <section className="preview-panel" aria-label="3D scene preview" ref={previewRef}><SplatViewer source={displaySource} /><div className="preview-caption"><div><span className="step-number">02</span><span>{displaySource.sample ? "A splat is a 3D scene made from photos. You can move around in it." : "A new way to revisit your capture."}</span></div><button className="text-button" title="Open a splat file from your computer (.ply, .spz, .splat or .ksplat)" onClick={() => splatInput.current?.click()}>Open a splat <ArrowUpRight size={15} /></button></div>
-          <input ref={splatInput} type="file" accept=".ply,.spz,.splat,.ksplat" className="sr-only" tabIndex={-1} aria-label="Open an existing splat" onChange={e => { const file = e.target.files?.[0]; if (file) { if (file.size > 100 * 1024 * 1024) setError("Choose a splat no larger than 100 MB."); else { setActiveId(null); setSource({ file, name: file.name.replace(/\.[^.]+$/, "") }); setError(""); } } e.target.value = ""; }} />
+          <input ref={splatInput} type="file" accept=".ply,.spz,.splat,.ksplat" className="sr-only" tabIndex={-1} aria-label="Open an existing splat" onChange={e => { const file = e.target.files?.[0]; if (file) { if (file.size > 100 * 1024 * 1024) setError("Choose a splat no larger than 100 MB."); else { if (!busy && !resume && !opening && !videoResume) setActiveId(null); setSource({ file, name: file.name.replace(/\.[^.]+$/, "") }); setError(""); } } e.target.value = ""; }} />
           <div className="capture-tip"><span className="tip-icon"><Footprints size={20} strokeWidth={1.4} /></span><div><strong>A little movement makes all the difference.</strong><p>Walk around your subject. Keep photos sharp, overlapping, and taken in consistent light.</p></div><button aria-label="Read capture tips" onClick={() => setGuide(true)}><ArrowUpRight size={19} /></button></div>
         </section>
       </div> : <section className="library"><div className="library-heading"><h2 ref={libraryHeading} tabIndex={-1} /* S7: focus lands here after a delete */>{captures.length} {captures.length === 1 ? "capture" : "captures"}</h2><button className="primary small" onClick={() => { clear(); setTab("studio"); }}><Plus size={16} /> New capture</button></div>

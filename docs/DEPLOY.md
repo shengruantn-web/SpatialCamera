@@ -33,7 +33,7 @@ The first deploy also needs steps 7 to 11 once.
 | Sites project | `.openai/hosting.json` `project_id` (`appgprj_6abcd2cb5ec88191b90720e2ef52d77b`) | The project that serves the site |
 | D1 database, binding `DB` | `.openai/hosting.json`, `vite.config.ts` | Bound by the host. `site-creator-d1` and the all-zero id in `vite.config.ts` are local placeholders |
 | R2 bucket, binding `BUCKET` | `.openai/hosting.json`, `vite.config.ts` | Bound by the host. `site-creator-r2` is the local placeholder |
-| Migrations | `drizzle/0000…0009`, in `drizzle/meta/_journal.json` order | The build copies them to `dist/.openai/drizzle` for the host |
+| Migrations | `drizzle/0000…0010`, in `drizzle/meta/_journal.json` order | The build copies them to `dist/.openai/drizzle` for the host |
 | Cron Trigger | `vite.config.ts` `triggers.crons` | `*/5 * * * *` |
 | Rate limiter, binding `SHARE_LIMITER` | `vite.config.ts` `ratelimits` | Namespace `1001`, 120 requests per 60 s per client IP |
 | `WORKER_TOKEN` secret | Host secret | At least 32 random characters, the same value on the GPU machine |
@@ -107,7 +107,7 @@ PRAGMA table_info(captures);
 PRAGMA table_info(owner_dispatch);
 ```
 
-*Worked when* the first query lists ten rows, `0000_parched_spencer_smythe.sql` through `0009_owner_dispatch.sql`. Check `captures.checkpoint_inputs` from 0008 and both `owner_dispatch.owner` and `owner_dispatch.last_turn` from 0009. Verify the schema directly if the host keeps migration records elsewhere. A missing turn table breaks worker claims.
+*Worked when* the first query lists eleven rows, `0000_parched_spencer_smythe.sql` through `0010_registered_photos.sql`. Check `captures.checkpoint_inputs` from 0008 and both `owner_dispatch.owner` and `owner_dispatch.last_turn` from 0009. Migration 0010 adds `extracted_frame_count`, `research_export` (default 0), `research_key`, `research_bytes`, `research_ply_sha256` and `research_sha256` to `captures`. Verify the schema directly if the host keeps migration records elsewhere. A missing turn table breaks worker claims.
 
 If the host did not apply them, the API fails on missing columns. Apply them in journal order with wrangler and a local config that is never committed:
 
@@ -271,9 +271,11 @@ The restore replaces the whole database. Everything written after the bookmark i
 
 ## Roll back a bad deploy
 
-Redeploy the previous good commit through Sites (*verify on first deploy*: write down how Sites deploys an earlier commit). Then run `npm run smoke:prod`.
+First check `SELECT status, COUNT(*) FROM captures WHERE research_export=1 GROUP BY status;` on a database at migration 0010 or later. If any rows remain, keep S27-aware claim, publication and garbage collection. Earlier builds can claim a package job as an ordinary job or remove a published ZIP during cleanup. Pause new requests and roll forward with a fix, or revert only the affected feature with these protections in place. Retain package objects and checksums in the same backup and deletion policy as other outputs.
 
-Do not restore the database for a code rollback. Every migration only adds tables, columns or indexes, so the previous release runs against the newer schema (inferred from the migrations; rolling back more than one release has not been tested). A rollback to a build before S20 fails the smoke check's status and cron lines with 404, which is expected.
+When no package rows exist, redeploy a compatible previous good revision through Sites and run `npm run smoke:prod`.
+
+Keep additive migrations when rolling code back. Older code can read the original columns but can have different publication and cleanup rules. A build before S20 returns 404 for the smoke check’s status and cron requests.
 
 ## Manual cleanup
 
@@ -286,17 +288,17 @@ SELECT id, status FROM captures WHERE gc_pending > 5 AND status IN ('ready','fai
 UPDATE captures SET gc_pending = 1 WHERE gc_pending > 5 AND status IN ('ready','failed');
 ```
 
-The next cron runs collect them, keeping the published PLY, SPZ and LOD. *Worked when* `gc_gave_up` drops to 0 and stays there.
+The next cron runs collect them, keeping the published PLY, SPZ, LOD and requested COLMAP package. *Worked when* `gc_gave_up` drops to 0 and stays there.
 
 If a capture gives up again, read the error logged before its "gave up" line (`Attempt garbage collection failed <id> …`), fix that cause and reset it again. If the cause cannot be fixed, clean up by hand:
 
 ```sql
-SELECT status, updated_at, datetime(updated_at / 1000, 'unixepoch') AS updated_utc, result_key, spz_key, lod_key, source_kind, keep_video FROM captures WHERE id = '<id>';
+SELECT status, updated_at, datetime(updated_at / 1000, 'unixepoch') AS updated_utc, result_key, spz_key, lod_key, research_key, source_kind, keep_video FROM captures WHERE id = '<id>';
 ```
 
 If the status is no longer `ready` or `failed`, the owner has retried or deleted the capture: stop, as that cleans up on its own. Otherwise, in the R2 bucket's object browser in the Cloudflare dashboard, delete the objects under `<id>/attempts/` except these:
 
-- `ready`: keep `result_key`, `spz_key` and `lod_key`. A `result_key` ending in `/result.ply` with an empty `spz_key` also keeps the `result.spz` beside it. For a `video` capture with `keep_video` 0, also delete everything under `<id>/video/`.
+- `ready`: keep `result_key`, `spz_key`, `lod_key` and `research_key`. A `result_key` ending in `/result.ply` with an empty `spz_key` also keeps the `result.spz` beside it. For a `video` capture with `keep_video` 0, also delete everything under `<id>/video/`.
 - `failed`: keep every object uploaded after `updated_at`, as the cron's collector does, since a retry started after you read the row may be storing it. `updated_utc` is that moment in UTC to the second, so compare in UTC and keep objects from that second too.
 
 Then mark it collected. `<status>` and `<updated_at>` are the values you read. As in the cron's collector, the update then changes nothing if the owner retried the capture meanwhile, even if that retry has already failed again (the retry's own collection takes over):

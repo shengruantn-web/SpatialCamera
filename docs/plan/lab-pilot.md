@@ -2,7 +2,7 @@
 
 **Decision as of 2026-12-12.** Offer an invited lab a dedicated Spatial Camera deployment for evaluating static scenes it has permission to capture. The evaluator should be able to send a colleague into the field with a phone, inspect registration failures and open accepted captures in the lab’s existing 3D tools. No customer commitment, measured savings or completed production acceptance is recorded here.
 
-The 0.4.0 sandbox milestone comes first. Use permitted test media, a disposable account and the integrated candidate to exercise the actual capture workflow. Record the revision, inputs, worker or test fixture used and resulting artifact. State which steps used fixtures. The operator details, commercial agreement and field evidence below apply when onboarding an external lab. [Release runbook](../LAUNCH.md)
+Exercise each release in a private sandbox first. Use permitted test media, a disposable account and the integrated candidate to exercise the actual capture workflow. Record the revision, inputs, worker or test fixture used and resulting artifact. State which steps used fixtures. The operator details, commercial agreement and field evidence below apply when onboarding an external lab. [Release runbook](../LAUNCH.md)
 
 ## What to sell and what to learn
 
@@ -26,7 +26,7 @@ These sources describe technical workflows. To establish demand, ask an evaluato
 |---|---|---|
 | 1 | Dedicated deployment and trusted operator (S24), followed by M6 release checks (S25) | Each lab has separate gateway access, storage, database and processor secret. Contributors see who can process their inputs. Deployment checks cover isolation, owner access, fair starts and the gateway. A known hardware configuration processes a real authorized scene through that URL. [ADR-0011](../adr/0011-single-operator-lab-deployments.md) · [Deployment guide](../DEPLOY.md) |
 | 2 | Owner capture report (S26) | Download the v1 JSON report from Studio and read it from the owner API. A ready photo capture, a failed capture, a video and a legacy PLY-only capture all satisfy the contract below. |
-| 3 | Registered photo and camera export | Load an exported real scene on a clean machine with the evaluator’s pinned COLMAP reader. It can resolve every registered camera and image, verify their hashes and reproject observations into the supplied image coordinates. Record command, tool version and result. |
+| 3 | Registered photo and camera export (S27) | Load an exported real scene on a clean machine with the evaluator’s pinned COLMAP reader. It can resolve every registered camera and image, verify their hashes and reproject observations into the supplied image coordinates. Record command, tool version and result. |
 | 4 | Fixed evaluation batch on the declared hardware | Record the complete cohort including failures, the evaluator’s time on both workflows, cost per accepted capture, and a written accept/decline decision. |
 
 ### Owner capture report
@@ -39,11 +39,28 @@ Tests must cover missing stage data, legacy outputs, retry and deletion, and den
 
 ### Registered photos and cameras
 
-Start with consented photo sets and the Mac backend. Bundle the exact images corresponding to the exported COLMAP cameras with stable frame IDs, hashes, image dimensions, camera models and distortion parameters. Pair the undistorted pixels with the undistorted camera model if exporting that representation. For each submitted frame, record whether it registered. Associate the package with the winning attempt and its assets. Account for package storage in quotas, retry cleanup, capture deletion and backup retention. Keep the owner’s existing share link limited to its approved viewing assets.
+In Studio, add the photos and choose **Include registered photos and cameras** before creating the capture. Confirm permission to keep the additional copy. Changing the selection clears the option. Resuming the same upload keeps the original choice. The site waits for an updated Mac processor with Brush and pycolmap 3.13.0. A requested package over 90 MiB fails the attempt. Start a new, smaller capture in that case.
 
-Each pose is an estimate from structure-from-motion. In COLMAP, rotation and translation map world coordinates to camera coordinates, with camera axes right, down and forward. Translation uses reconstruction units with unknown metric scale. The Mac worker estimates an up direction from cameras when the geometry allows it. Its world origin and heading are local to the scene. Include the applied alignment method and make any conversion into the splat’s frame explicit. Unsupported dimensions include geographical position, independent pose accuracy, synchronized IMU/depth and cross-scene registration. [COLMAP image pose convention](https://colmap.github.io/format.html#images-txt) · [Mac backend](../../gpu-worker/mac_pipeline.py)
+For a ready capture, save **Download COLMAP package**, **Download PLY** and **Download capture report** together in a private folder. The [v1 package](../specs/capture-pipeline.md#720-registered-photos-and-cameras-s27) pairs undistorted pixels with their undistorted cameras. Its manifest identifies every submitted frame, including any that failed to register. Original filenames and unregistered pixels are excluded. A share never grants access to the package. Deleting a capture cannot remove previously downloaded copies.
 
-Verify on a fixture containing a rotated portrait, a landscape image and a frame that failed registration. Have the independent reader resolve each registered frame exactly once and reproduce the exported model’s pixel observations and residuals within the numerical tolerance documented for the fixture. File counts or an attractive viewer image alone cannot reveal an inverted pose. The retry checkpoint carries a sparse model and backend metadata but omits the associated image pixels. Video needs an explicit selected-frame-to-source timestamp map and permission to retain those frames after the source video is deleted. Defer a video research export until both are tested.
+Each pose is an estimate from structure-from-motion. In COLMAP, rotation and translation map world coordinates to camera coordinates, with camera axes right, down and forward. Translation uses reconstruction units with unknown metric scale. The Mac worker estimates an up direction from cameras when the geometry allows it. Its world origin and heading are local to the scene. The manifest records the applied alignment method. The exporter applies no splat transform. Registration to the PLY has not been independently measured. Unsupported dimensions include geographical position, independent pose accuracy, synchronized IMU/depth and cross-scene registration. [COLMAP image pose convention](https://colmap.github.io/format.html#images-txt) · [Mac backend](../../gpu-worker/mac_pipeline.py)
+
+### Check a downloaded package
+
+Use a clean Python 3.12 environment and a trusted export. Run these commands from the repository root with the actual local names of your files. Keep the report obtained from the signed-in site separate from third-party files.
+
+```sh
+python3.12 -m venv .local/reader
+.local/reader/bin/python -m pip install -r gpu-worker/requirements-mac.txt
+.local/reader/bin/python scripts/verify-research.py /path/to/research.zip \
+  --ply /path/to/result.ply --report /path/to/report.json
+```
+
+The [reader](../../scripts/verify-research.py) reads only local paths. With all three inputs, a successful JSON result includes `report_checked: true` and `ply_hash_checked: true`. Check the capture ID, registered and submitted frame counts, observation count, RMS and maximum pixel residuals. A nonzero exit means a check failed. Keep those files apart from accepted scenes until the cause is understood. The ZIP alone can be inspected without verifying the PLY or owner report.
+
+The reader checks paths, sizes, hashes, image dimensions, camera and pose correspondence, and tracks. It projects observations using the manifest and compares those coordinates to pycolmap with an absolute tolerance of 0.0000001 pixels and relative tolerance of 0.000000000001. The reported residuals compare projections to **observed** pixels, which can differ because of measurement error. Agree a quality threshold with the evaluator before processing. Record the version, result and any changes required by the lab’s tool. [Local results](runs/2027-01-01-s27.md)
+
+Video export is deferred until selected frames can be mapped to source timestamps and the lab authorizes retaining them after the source video is deleted.
 
 ## Acceptance at the pilot site
 
@@ -55,4 +72,4 @@ Verify on a fixture containing a rotated portrait, a landscape image and a frame
 | Interoperability | For each research export offered, a lab engineer imports one accepted scene outside Spatial Camera and records tool version, counts, image checks, pose test and any manual fixes. Claims about a different importer require a separate run. |
 | Economics and decision | Log wall time, worker-occupied minutes including failed attempts, storage and operator/support minutes. Cost per accepted scene = attributable compute, storage and labor cost ÷ number of scenes the lab accepts. Report zero accepted as unquotable. Compare hands-on minutes against the lab’s baseline on the same inputs. Record whether it accepted the deliverables, paid, and commissioned another batch as separate outcomes. |
 
-**Current evidence.** One documented Mac run reconstructed 64 photos locally in 21.9 minutes, with 64/64 registered in its alignment log. The same dataset underlies the preview and retry measurements. The owner API reports observed processing metrics. A diverse pilot cohort, field phone tests, production isolation, a comparable CUDA run, a research export import and buyer acceptance still need evidence. [Mac capture](runs/2026-11-22-s4-e2e.md) · [Preview](runs/2026-12-04-s11-preview.md) · [Retry](runs/2026-12-06-s13-reuse.md)
+**Current evidence.** One documented Mac run reconstructed 64 photos locally in 21.9 minutes, with 64/64 registered in its alignment log. The same dataset underlies the preview and retry measurements. The owner API reports observed processing metrics. A diverse pilot cohort, field phone tests, production isolation, a comparable CUDA run, an import by the evaluator and buyer acceptance still need evidence. [Mac capture](runs/2026-11-22-s4-e2e.md) · [Preview](runs/2026-12-04-s11-preview.md) · [Retry](runs/2026-12-06-s13-reuse.md)

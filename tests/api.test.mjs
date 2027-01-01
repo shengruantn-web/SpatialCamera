@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { gzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { applyMigrations, migrate, readMigrations } from '../db/migrate.mjs';
 import { plyHeader, splatPly } from './fixtures/splat-ply.mjs';
@@ -104,8 +106,8 @@ test('stalled jobs become retryable failures without inventing results', async (
 // ---- S2: API integrity + hot path -------------------------------------------------------------
 const splat = splatPly;
 const settle = () => new Promise(resolve => setTimeout(resolve, 400));
-async function uploadedCapture() {
-  const capture = await (await request('captures', 'POST', manifest())).json();
+async function uploadedCapture(options = {}) {
+  const capture = await (await request('captures', 'POST', { ...manifest(), ...options })).json();
   for (const image of capture.images) assert.equal((await request(`captures/${capture.id}/images/${image.id}`, 'PUT', png)).status, 200);
   return capture;
 }
@@ -240,7 +242,7 @@ test('requests never run DDL; the schema comes from migrations, which upgrade le
     const bucket = await fresh.getR2Bucket('BUCKET');
     await bucket.put('legacy/result.ply', splat(7));
     await bucket.put('legacy/images/img', png);
-    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */, '0008_stage_checkpoints.sql' /* S13 */, '0009_owner_dispatch.sql' /* S24 */]);
+    assert.deepEqual(await applyMigrations(db), ['0001_api_integrity_hot_path.sql', '0002_spz_result.sql', '0003_attempt_keys_gc.sql', '0004_share_links.sql' /* S8 */, '0005_video_source.sql' /* S10 */, '0006_preview_tier.sql' /* S11 */, '0007_lod_tier.sql' /* S12 */, '0008_stage_checkpoints.sql' /* S13 */, '0009_owner_dispatch.sql' /* S24 */, '0010_registered_photos.sql' /* S27 */]);
     assert.deepEqual(await applyMigrations(db), []);
     const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'").all()).results.map(r => r.name).sort();
     assert.deepEqual(indexes, ['captures_gc_pending_idx', 'captures_owner_created_idx', 'captures_status_created_idx', 'captures_status_updated_idx', 'images_capture_uploaded_idx', 'shares_capture_created_idx', 'shares_token_hash_idx' /* S8 */]);
@@ -1564,4 +1566,163 @@ test('capture report preserves unknown legacy times and distinguishes videos fro
     });
     assert.deepEqual(Buffer.from(await (await request(`captures/${id}/result.ply?download`)).arrayBuffer()), ply);
   }
+});
+
+// S27. Python's zipfile is the format used by the real processor. This checks the storage contract.
+// The Mac exporter and clean reader tests cover actual COLMAP model and pixel correspondence.
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+function researchFixture(job, ply, options = {}) {
+  const frames = job.images.map(({ id }, i) => ({ id, registered: true, path: `images/frame_${String(i).padStart(5, '0')}.png` }));
+  const names = [...frames.map(f => f.path), 'sparse/cameras.bin', 'sparse/images.bin', 'sparse/points3D.bin'];
+  const files = Object.fromEntries(names.map(name => [name, { bytes: 3, sha256: sha('xyz') }]));
+  const meta = { version: 1, capture_id: job.id, frames, files, ply_sha256: sha(ply), ...options };
+  return execFileSync(process.env.PYTHON ?? 'python3', ['-c', `
+import io, json, sys, zipfile
+z = io.BytesIO()
+manifest = sys.stdin.buffer.read()
+with zipfile.ZipFile(z, 'w') as archive:
+    archive.writestr('manifest.json', manifest)
+    for name in json.loads(manifest)['files']:
+        archive.writestr(name, b'xyz')
+sys.stdout.buffer.write(z.getvalue())
+`], { input: JSON.stringify(meta) });
+}
+const uploadResearch = (job, body, hash = sha(body)) => request(`worker/${job.id}/research.zip`, 'PUT', body,
+  { authorization: `Bearer ${token}`, 'x-job-lease': job.lease, 'x-research-sha256': hash });
+const researchClaim = async id => {
+  const { job } = await (await worker('claim', 'POST', { research_export: true })).json();
+  assert.equal(job?.id, id);
+  assert.equal(job.research_export, true);
+  return job;
+};
+async function requestResearch() {
+  const { id } = await uploadedCapture({ research_export: true });
+  assert.equal((await request(`captures/${id}/submit`, 'POST')).status, 200);
+  return id;
+}
+
+test('S27 opt-in is explicit, immutable, photo-only and requires a capable processor', async () => {
+  for (const invalid of ['true', 1, null]) {
+    assert.equal((await request('captures', 'POST', { ...manifest(), research_export: invalid })).status, 400);
+  }
+  assert.equal((await request('captures', 'POST', { source: 'video', name: 'Video', research_export: true,
+    video: { name: 'clip.mp4', bytes: 4000, mime: 'video/mp4' } })).status, 400);
+  const id = await requestResearch();
+  const detail = async () => (await (await request(`captures/${id}`)).json()).capture;
+  assert.equal((await detail()).research_export, 1);
+  await request(`captures/${id}`, 'PATCH', { name: 'New name', research_export: false });
+  assert.equal((await detail()).research_export, 1);
+  const regular = await queuedAndClaimed();
+  assert.equal(regular.job.research_export, false);
+  await toExporting(regular.job);
+  assert.equal((await uploadResearch(regular.job, Buffer.from('not opted in'))).status, 409);
+  assert.equal((await worker(`${regular.job.id}/result`, 'PUT', splat(1), regular.job.lease)).status, 200);
+  assert.equal((await request(`captures/${regular.job.id}/research.zip`)).status, 404);
+  assert.equal((await (await worker('claim', 'POST', { research_export: 'true' })).json()).job, null);
+  const job = await researchClaim(id);
+  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'training', metrics: { extracted_frame_count: 12 } }, job.lease)).status, 400);
+  assert.equal((await uploadResearch(job, Buffer.from('too early'))).status, 409);
+  await worker(`${id}/status`, 'PATCH', { status: 'failed' }, job.lease);
+});
+
+test('S27 validates ZIP, frame IDs and PLY digest, then publishes only the matching owner package', async () => {
+  const id = await requestResearch(), job = await researchClaim(id);
+  const base = `captures/${id}`, path = `${base}/research.zip`, ply = splat(27);
+  await toExporting(job);
+  const spz = spzFixture(16);
+  assert.equal((await worker(`${id}/result.spz`, 'PUT', spz, job.lease)).status, 200);
+  assert.equal((await worker(`${id}/result`, 'PUT', ply, job.lease)).status, 409);
+  const zip = researchFixture(job, ply, { padding: 'x'.repeat(30000) });
+  const other = { ...job, images: job.images.slice().reverse() };
+  for (const bad of [Buffer.from('not a zip'), zip.subarray(0, -1), researchFixture(job, ply, { capture_id: 'other' }), researchFixture(other, ply)]) {
+    assert.equal((await uploadResearch(job, bad)).status, 400);
+  }
+  assert.equal((await uploadResearch(job, zip, '0'.repeat(64))).status, 400);
+  assert.equal((await uploadResearch(job, zip)).status, 200);
+  assert.equal((await request(path)).status, 404);
+  const pending = (await (await request(base)).json()).capture;
+  assert.equal(pending.research_bytes, null);
+  assert.equal('research_key' in pending, false);
+  assert.equal((await worker(`${id}/result`, 'PUT', splat(28), job.lease)).status, 400);
+  assert.equal((await worker(`${id}/result`, 'PUT', ply, job.lease)).status, 200);
+  assert.equal((await uploadResearch(job, zip)).status, 200);
+  const ready = (await (await request(base)).json()).capture;
+  assert.equal(ready.research_bytes, zip.length);
+  assert.equal(ready.status, 'ready');
+  assert.equal((await listKeys(`${id}/attempts/`)).length, 3, 'GC keeps exactly ZIP, PLY and SPZ');
+  const report = await (await request(`${base}/report.json`)).json();
+  assert.deepEqual(report.artifacts.colmap_zip, { bytes: zip.length, path: `/api/${path}`, sha256: sha(zip) });
+  assert.equal(report.artifacts.ply.sha256, sha(ply));
+  assert.deepEqual(Buffer.from(await (await request(`${base}/scene`)).arrayBuffer()), spz);
+  const download = await request(path);
+  assert.equal(download.headers.get('cache-control'), 'private, no-store');
+  assert.equal(download.headers.get('content-type'), 'application/zip');
+  assert.match(download.headers.get('content-disposition'), /attachment; filename=.*\.zip"/);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), zip);
+  assert.equal((await request(path, 'GET', null, { 'oai-authenticated-user-email': 'someone-else@example.invalid' })).status, 404);
+  assert.equal((await mf.dispatchFetch(`http://localhost/api/${path}`)).status, 401);
+  assert.equal((await request(base, 'DELETE')).status, 200);
+  assert.equal((await request(path)).status, 404);
+  assert.deepEqual(await listKeys(`${id}/`), []);
+});
+
+test('S27 enforces stored bytes, covers failure and retry, and fences competing PLY and package uploads', async () => {
+  const id = await requestResearch(), job = await researchClaim(id), ply = splat(25);
+  const db = await mf.getD1Database('DB');
+  await toExporting(job);
+  const zip = researchFixture(job, ply);
+  const row = () => db.prepare('SELECT research_key,research_bytes,research_ply_sha256,research_sha256 FROM captures WHERE id=?').bind(id).first();
+  const empty = { research_key: null, research_bytes: null, research_ply_sha256: null, research_sha256: null };
+  await db.prepare("INSERT INTO captures (id,owner,name,status,created_at,updated_at,image_count,result_bytes) VALUES ('full-s27',?,'quota','ready',1,1,12,?)")
+    .bind(owner, 20 * 1024 ** 3).run();
+  try {
+    assert.equal((await uploadResearch(job, zip)).status, 413);
+    assert.deepEqual(await row(), empty);
+    assert.deepEqual(await listKeys(`${id}/attempts/`), []);
+  } finally { await db.prepare("DELETE FROM captures WHERE id='full-s27'").run(); }
+  assert.equal((await uploadResearch(job, zip)).status, 200);
+  assert.equal((await worker(`${id}/status`, 'PATCH', { status: 'failed' }, job.lease)).status, 200);
+  assert.deepEqual(await row(), empty);
+  assert.equal((await request(`captures/${id}/submit`, 'POST')).status, 200);
+  const retry = await researchClaim(id);
+  await toExporting(retry);
+  assert.equal((await uploadResearch(job, zip)).status, 409);
+  assert.equal((await uploadResearch(retry, zip)).status, 200);
+  // Old PLY passes its initial check but the package is replaced before the final UPDATE.
+  const slow = heldRequest(`worker/${id}/result`, { authorization: `Bearer ${token}`, 'x-job-lease': retry.lease }, ply.length);
+  slow.send(ply.subarray(0, 16));
+  await settle();
+  const next = splat(26), replacement = researchFixture(retry, next);
+  assert.equal((await uploadResearch(retry, replacement)).status, 200);
+  slow.send(ply.subarray(16)); slow.end();
+  assert.ok([400, 409].includes((await slow.response).status));
+  assert.equal((await worker(`${id}/result`, 'PUT', next, retry.lease)).status, 200);
+  assert.deepEqual(Buffer.from(await (await request(`captures/${id}/research.zip`)).arrayBuffer()), replacement);
+  assert.equal((await listKeys(`${id}/attempts/`)).length, 2);
+});
+
+test('S27 the same ZIP retried during PLY publication is idempotent and an expired lease loses its ZIP', async () => {
+  const id = await requestResearch(), job = await researchClaim(id), ply = splat(42);
+  const db = await mf.getD1Database('DB');
+  const zip = researchFixture(job, ply);
+  await toExporting(job);
+  assert.equal((await uploadResearch(job, zip)).status, 200);
+  await db.prepare('UPDATE captures SET updated_at=1 WHERE id=?').bind(id).run();
+  const expired = await (await request(`captures/${id}`)).json();
+  assert.equal(expired.capture.status, 'failed');
+  assert.equal((await request(`captures/${id}/research.zip`)).status, 404);
+  const refs = await db.prepare('SELECT research_key,research_bytes,research_sha256,research_ply_sha256 FROM captures WHERE id=?').bind(id).first();
+  assert.deepEqual(Object.values(refs), [null, null, null, null]);
+
+  assert.equal((await request(`captures/${id}/submit`, 'POST')).status, 200);
+  const retry = await researchClaim(id);
+  await toExporting(retry);
+  assert.equal((await uploadResearch(retry, zip)).status, 200);
+  const slow = heldRequest(`worker/${id}/result`, { authorization: `Bearer ${token}`, 'x-job-lease': retry.lease }, ply.length);
+  slow.send(ply.subarray(0, 16)); await settle();
+  assert.equal((await uploadResearch(retry, zip)).status, 200);
+  slow.send(ply.subarray(16)); slow.end();
+  assert.equal((await slow.response).status, 200);
+  assert.deepEqual(Buffer.from(await (await request(`captures/${id}/research.zip`)).arrayBuffer()), zip);
+  assert.equal((await listKeys(`${id}/attempts/`)).length, 2, 'won only the published pair');
 });

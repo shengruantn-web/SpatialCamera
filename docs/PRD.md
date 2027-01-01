@@ -87,7 +87,7 @@ The same capture flow lets someone keep a place or object as an explorable scene
 |---|---|---|
 | R6.1 | Tell contributors who operates the processor and which captures it can access | Dedicated deployment per lab, one trusted operator, and fair scheduling by job starts. Verify the named operator and separation of resources at deployment. [ADR-0011](adr/0011-single-operator-lab-deployments.md) |
 | R6.2 | Download an owner-only record of a finished or failed capture | ✅ S26. Studio and the authenticated API provide a [v1 JSON report](specs/capture-pipeline.md#719-owner-capture-report-s26) with current-attempt times, registration fraction and available files. Save the report before retrying a failed attempt. |
-| R6.3 | Open the registered images and estimated cameras in the evaluator’s tool | ❌ Planned photo export with image hashes, camera convention, scale status and a recorded import test. The current worker checkpoint supports retries. |
+| R6.3 | Open the registered images and estimated cameras in the evaluator’s tool | S27 provides a private [Mac photo export](specs/capture-pipeline.md#720-registered-photos-and-cameras-s27), hashes and a pinned reader. [Local import](plan/runs/2027-01-01-s27.md) passed. The evaluator must repeat the import in the agreed tool and assess the result. |
 | R6.4 | Determine whether a second batch is worth buying | ❌ A named evaluator must compare staff time and usable captures against the lab’s existing workflow and record an acceptance or rejection. |
 
 ## 5. Success metrics

@@ -83,7 +83,7 @@ The owner explicitly deferred nontechnical launch jobs. S25 targets a reviewed, 
 
 ## M7 — Private lab evaluation (2027-01-01)
 
-The next three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existing Studio workflow and the owner boundary on every download. Review each integrated revision, verify it against disposable storage and record both push and PR CI. A private sandbox release does not qualify the product for customer intake.
+These three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existing Studio workflow and the owner boundary on every download. Review each integrated revision, verify it against disposable storage and record both push and PR CI. A private sandbox release does not qualify the product for customer intake.
 
 | Shipment | User outcome | Release checks |
 |---|---|---|
@@ -141,3 +141,4 @@ The next three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the exi
 
 | 2026-12-12 | S24 | Implemented and independently reviewed: ADR-0011 selects dedicated lab deployments with a trusted operator; inputs are disclosed before upload. Migration 0009 adds persistent owner dispatch turns. A D1 transaction claims the least recently served queued account and records its turn; submission FIFO within each account, unique concurrent leases, full rollback on turn failure, and cleanup with the last tombstone are tested. Fairness is by starts, not GPU time. |
 | 2026-12-12 | S25 | 0.4.0 sandbox engineering candidate: PRD, pilot DoD, ADRs, CHANGELOG and launch runbook updated; `launch:check` distinguishes deferred public gates from sandbox acceptance. 281 Node tests passed serially, 238 Python tests passed; 18 browser checks passed in one Chrome run and the existing keyboard screenshot check passed unchanged on isolated rerun (1 opt-in remote sample skipped). Typecheck, lint, build, notices and Wrangler dry-run passed. Production audit zero vulnerabilities; full audit eight moderate development advisories. Remote CI must pass before shipment is reported complete. [Validation and limitations](runs/2026-12-12-s24-s25.md). |
+| 2027-01-01 | S26 | [0.5.0 evidence](runs/2027-01-01-s26.md). Owner JSON report and measured Studio details. Reviewed commit `0e57d7b` passed branch and pull request CI. |
