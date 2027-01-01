@@ -760,6 +760,18 @@ D1 conditionally records a fresh attempt key, size and both hashes while the lea
 
 **Acceptance.** Use the [independent import procedure](../plan/lab-pilot.md#check-a-downloaded-package) and record image and observation counts, missing frames, residuals, corrections and importer version. [Local evidence](../plan/runs/2027-01-01-s27.md) covers one Mac scene and synthetic negative controls.
 
+### 7.21 One-time operator maintenance (S30, X4 and R5.3)
+
+The optional `MAINTENANCE_TOKEN` must contain 64 lowercase hex digits and differ from `WORKER_TOKEN`. Disabled routes return 404. The client sends a Bearer token using the deployment operator's service access. A visitor identity, processor token or share token grants no maintenance access. Neither route claims work or records a processor or scheduled heartbeat.
+
+**GET `/api/maintenance/status`.** A single D1 query and an R2 list limited to one entry check both bindings without writes. The response contains counts for stale active leases, deletions due for a pass, collectible terminal attempts and abandoned collections. It also contains ages in whole seconds for the last cron start, manual start and manual completion. An unseen event has a null age. It returns no capture records, filenames, storage keys, user identities or credentials. This check does not enumerate orphan objects.
+
+**POST `/api/maintenance/run`.** Require the exact path, an empty body, no query parameters and `X-Spatial-Maintenance: run`. Reject cross-site writes. One conditional D1 statement uses the existing `worker_health` table to admit a start. A scheduled age through 600 seconds blocks admission (409). Only one manual start can win per five minutes across isolates (429 for a competing request). Failure retains the cooldown.
+
+An admitted run expires stale leases, then uses the same bounded purge, attempt collection and orphan sweep as §7.10. The pass uses up to 43 storage calls including admission, the lease sweep and completion. A failure in one cleanup phase still permits the next phase to run. A failed phase, capture operation or multipart cancellation prevents a clean completion marker and yields 503. Cleanup that already happened is permanent. A successful response counts expired leases, removed capture rows, captures whose collection mark cleared, and orphan objects deleted. Unfinished work stays eligible according to existing limits and retention rules. A late completion cannot mark a newer start complete. Scheduled execution can resume independently.
+
+The CLI requires an explicit origin and either `--check` or `--run`. It refuses redirects, sends one request and outputs only validated aggregate fields. See the [operator procedure](../DEPLOY.md#one-operator-pass-when-scheduled-cleanup-is-missing).
+
 ## 8. Client-side preparation (S6, S9, S14, S19; R1.3, R1.4, R1.6)
 
 Everything here runs in the browser before upload. The server contract is unchanged: it accepts JPG/PNG only (§7.2).

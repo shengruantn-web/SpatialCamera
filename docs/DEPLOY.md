@@ -44,6 +44,7 @@ The first deploy also needs steps 7 to 11 once.
 | Migrations | `drizzle/0000…0010`, in `drizzle/meta/_journal.json` order | The build copies them to `dist/.openai/drizzle` for the host |
 | Cron Trigger | `vite.config.ts` `triggers.crons` | `*/5 * * * *` |
 | Rate limiter, binding `SHARE_LIMITER` | `vite.config.ts` `ratelimits` | Namespace `1001`, 120 requests per 60 s per client IP |
+| `MAINTENANCE_TOKEN` | Optional host secret | 64 random lowercase hex characters for a trusted operator to perform [one cleanup pass](#one-operator-pass-when-scheduled-cleanup-is-missing) |
 | `WORKER_TOKEN` secret | Host secret | At least 32 random characters, the same value on the GPU machine |
 | `LOCAL_DEV` | Never | Absent |
 | `SHARE_RATE_LIMIT` | Optional variable | Per-isolate fallback limit, used only without a working `SHARE_LIMITER` |
@@ -290,6 +291,40 @@ When no package rows exist, redeploy a compatible previous good revision through
 Keep additive migrations when rolling code back. Older code can read the original columns but can have different publication and cleanup rules. A build before S20 returns 404 for the smoke check’s status and cron requests.
 
 ## Manual cleanup
+
+### One operator pass when scheduled cleanup is missing
+
+Use this procedure when the scheduled heartbeat is missing or more than 600 seconds old. First check the trigger, Worker logs and storage health. A completed manual pass leaves the scheduled check open. It has no timer and never retries.
+
+**Enable only for the trusted deployment operator.** Generate an independent 32-byte random secret in lowercase hexadecimal form, for example with `openssl rand -hex 32`. Configure it as the hosted secret `MAINTENANCE_TOKEN` on the next deploy. Keep it separate from the GPU token and the gateway's service credential. A missing, malformed or shared maintenance secret disables the endpoint. To disable it later, remove the secret and deploy again.
+
+**Inspect first.** Use the exact site origin without a path. Provide gateway service headers through the protected `SPATIAL_GATEWAY_HEADERS` environment when required. In a private Bash shell, read the maintenance secret without echoing it.
+
+```sh
+read -rs MAINTENANCE_TOKEN && export MAINTENANCE_TOKEN
+npm run --silent maintenance -- --check https://your-site
+```
+
+The check reads D1 counts and tests bucket listing. It fetches no media and writes no records. Review stale leases, due deletions, eligible collections and `gc_gave_up`. The last count needs the separate procedure below. A zero backlog cannot rule out orphaned objects. An absent or older completion than the most recent start can mean an interrupted pass. Check the logs before acting.
+
+**Run once only when removal is intended.** Verify the target deployment, retention policy, recovery point and incomplete multipart lifecycle rule first. This deployment-wide action can permanently delete eligible objects, finalize deletions and mark expired jobs failed. A database restore cannot recover a deleted object. The pass takes no capture identifier or object key.
+
+```sh
+npm run --silent maintenance -- --run https://your-site
+npm run --silent maintenance -- --check https://your-site
+unset MAINTENANCE_TOKEN
+```
+
+A success reports work observed during this pass. The storage budget can leave more work for later. Compare the counts afterward. The one-hour grace period still applies. A pass can overlap a scheduled run that resumes after it starts. Do not add the two sets of counts together.
+
+| Response | Operator action |
+|---|---|
+| 401 or 404 | Verify the application version, service access and distinct maintenance secret. |
+| 409 | A recent scheduled heartbeat blocked the request. Verify the next scheduled run. |
+| 429 | Another manual pass started within five minutes. Inspect its completion before doing anything else. |
+| 503 or interrupted connection | Some work may already have happened. Check status and logs. An aborted multipart upload can leave parts for the bucket lifecycle rule. Verify removal separately. |
+
+Never use an operator pass as proof of the five-minute trigger. Recheck the scheduler with the applicable smoke profile and verify actual removal on a disposable capture. [Rehearsal evidence](plan/runs/2027-01-01-s30.md)
 
 ### Attempt files after "need manual cleanup"
 

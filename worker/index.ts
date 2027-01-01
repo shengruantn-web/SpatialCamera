@@ -10,6 +10,7 @@ interface Env {
   DB: D1Database;
   BUCKET: R2Bucket;
   WORKER_TOKEN?: string;
+  MAINTENANCE_TOKEN?: string;
   LOCAL_DEV?: string;
   SHARE_RATE_LIMIT?: string; // S8: public share requests per IP per minute, per isolate
   SHARE_LIMITER?: RateLimiter; // S15: Workers Rate Limiting binding for the public share routes (optional)

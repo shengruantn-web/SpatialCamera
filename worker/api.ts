@@ -14,6 +14,7 @@ export interface ApiEnv {
   DB: D1Database;
   BUCKET: R2Bucket;
   WORKER_TOKEN?: string;
+  MAINTENANCE_TOKEN?: string;
   LOCAL_DEV?: string;
 }
 type Job = {
@@ -119,14 +120,24 @@ export async function handleScheduled(env: Pick<ApiEnv, "DB" | "BUCKET">) {
   const now = Date.now();
   await sweepStaleLeases(env.DB, now, heartbeat(env.DB, "cron", now));
   if (!env.BUCKET) return;
-  // S7: deletions first, within their own share of the run's subrequests; the attempt collection gets
-  // the rest less the orphan sweep's fixed share, so the run as a whole still makes at most
-  // 1 + GC_SUBREQUESTS_PER_RUN calls (§7.10).
-  const purge = { left: PURGE_SUBREQUESTS_PER_RUN };
-  await purgeDeletedCaptures(env, { budget: purge }).catch(error => console.error("Capture deletion run failed", error));
-  await collectAttemptGarbage(env, { budget: { left: GC_SUBREQUESTS_PER_RUN - ORPHAN_SWEEP_SUBREQUESTS - (PURGE_SUBREQUESTS_PER_RUN - purge.left) } })
-    .catch(error => console.error("Attempt collection run failed", error)); // S7: the orphan sweep still runs
-  await sweepOrphanedPrefixes(env).catch(error => console.error("Orphan sweep failed", error)); // S7
+  await cleanupPass(env);
+}
+
+/** Scheduled and operator runs share the same retention rules and 40-call storage budget.
+ * Keep going if one phase fails, but never issue a clean operator receipt for a partial failure. */
+async function cleanupPass(env: Pick<ApiEnv, "DB" | "BUCKET">) {
+  const failed = (phase: string) => (error: unknown) => {
+    console.error(phase, error);
+    return null;
+  };
+  const purge: Budget = { left: PURGE_SUBREQUESTS_PER_RUN };
+  const purged = await purgeDeletedCaptures(env, { budget: purge }).catch(failed("Capture deletion run failed"));
+  const used = PURGE_SUBREQUESTS_PER_RUN - purge.left;
+  const attempts: Budget = { left: GC_SUBREQUESTS_PER_RUN - ORPHAN_SWEEP_SUBREQUESTS - used };
+  const collected = await collectAttemptGarbage(env, { budget: attempts }).catch(failed("Attempt collection run failed"));
+  const orphans = await sweepOrphanedPrefixes(env).catch(failed("Orphan sweep failed"));
+  if (purge.failed || attempts.failed || purged === null || collected === null || orphans === null) return null;
+  return { purged_captures: purged, collected_captures: collected, orphan_objects_deleted: orphans };
 }
 
 /** Leases are bearer secrets, so R2 keys carry a digest of the lease rather than the lease itself. */
@@ -200,7 +211,7 @@ const GC_MIN_PER_CAPTURE = 5;
  * the others (the cron orders by it) and given up after GC_MAX_FAILURES, keeping a truthy mark for the logs.
  */
 export const GC_MAX_FAILURES = 5;
-type Budget = { left: number };
+type Budget = { left: number; failed?: boolean };
 const spend = (budget: Budget) => { budget.left--; };
 /** Lists keys under a prefix, a bounded number of pages, and deletes those not kept; true if more remain. */
 async function deleteUnder(bucket: R2Bucket, prefix: string, keep: (object: R2Object) => boolean = () => false, pages = 1, budget: Budget = { left: Infinity }, reserve = 0) {
@@ -270,6 +281,7 @@ export async function collectAttemptGarbage(env: Pick<ApiEnv, "DB" | "BUCKET">, 
     if (budget.left < GC_MIN_PER_CAPTURE) break;
     try { if (await collectCapture(env, id, budget)) cleaned++; }
     catch (error) {
+      budget.failed = true;
       console.error("Attempt garbage collection failed", id, error);
       try {
         spend(budget);
@@ -313,13 +325,12 @@ type PurgeOutcome = "more" | "emptied" | "removed";
  * "more" when the budget ran out first.
  */
 async function purgeCapture(env: Pick<ApiEnv, "DB" | "BUCKET">, id: string, since: number, budget: Budget, upload?: VideoUpload): Promise<PurgeOutcome> {
-  // S10: an in-flight video upload is aborted first, so a listing taken after it sees everything the
-  // upload could ever store (no route completes it once the row is `deleting`). A failed abort is only
-  // logged: parts are not objects, and R2 expires incomplete multipart uploads after seven days (§7.11).
+  // S10: abort before listing. Incomplete parts require R2's lifecycle rule on failure (§7.11).
+  // Continue the purge but withhold a successful operator receipt if cancellation is unconfirmed.
   if (upload?.video_upload_id && upload.video_key) {
     if (budget.left < 4) return "more";
     spend(budget);
-    await abortVideoUpload(env.BUCKET, upload.video_key, upload.video_upload_id);
+    if (!await abortVideoUpload(env.BUCKET, upload.video_key, upload.video_upload_id)) budget.failed = true;
   }
   // A page needs a list and a delete, and the final statement one more.
   while (budget.left >= 3) {
@@ -361,6 +372,7 @@ export async function purgeDeletedCaptures(env: Pick<ApiEnv, "DB" | "BUCKET">, {
     if (budget.left < 3) break;
     try { if (await purgeCapture(env, id, since, budget, upload) === "removed") removed++; }
     catch (error) {
+      budget.failed = true;
       console.error("Capture deletion failed; the next run retries it", id, error);
       if (budget.left < 1) break;
       spend(budget);
@@ -417,10 +429,10 @@ export async function sweepOrphanedPrefixes(env: Pick<ApiEnv, "DB" | "BUCKET">,
 }
 // ---- S10: video multipart uploads (spec §7.11) -------------------------------------------------------
 type VideoUpload = Pick<Job, "video_key" | "video_upload_id">;
-/** Never throws: an upload that cannot be aborted now is expired by R2's default seven-day lifecycle rule. */
+/** Never throws. A failed abort relies on the bucket's incomplete-upload lifecycle rule. */
 async function abortVideoUpload(bucket: R2Bucket, key: string, uploadId: string) {
-  try { await bucket.resumeMultipartUpload(key, uploadId).abort(); }
-  catch (error) { console.error("Could not abort a video upload; R2 expires it after seven days", key, error); }
+  try { await bucket.resumeMultipartUpload(key, uploadId).abort(); return true; }
+  catch (error) { console.error("Could not abort a video upload. Verify the R2 lifecycle rule.", error); return false; }
 }
 /** A writer stored `key` and now commits it: if the commit throws, the object goes with it (§7.10). */
 async function committing<T>(bucket: R2Bucket, key: string, commit: () => Promise<T>) {
@@ -620,11 +632,14 @@ async function storeSplat(request: Request, bucket: R2Bucket, key: string, forma
 async function verifyWorker(request: Request, env: ApiEnv) {
   if (!env.WORKER_TOKEN || env.WORKER_TOKEN.length < 32) fail("GPU worker authentication is not configured.", 503);
   const supplied = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+  if (!await matchesToken(supplied, env.WORKER_TOKEN)) fail("Unauthorized worker.", 401);
+}
+async function matchesToken(supplied: string, expected: string) {
   const digest = async (s: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-  const [a, b] = await Promise.all([digest(supplied), digest(env.WORKER_TOKEN)]);
+  const [a, b] = await Promise.all([digest(supplied), digest(expected)]);
   let difference = 0;
   for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
-  if (difference) fail("Unauthorized worker.", 401);
+  return difference === 0;
 }
 // ---- S20 (spec §7.17): operator status --------------------------------------------------------------
 const STATUSES = ["uploading", "queued", ...active, "ready", "failed", "deleting"];
@@ -659,6 +674,84 @@ async function operationsStatus(db: D1Database, now: number) {
   };
 }
 // ---- end S20 ----------------------------------------------------------------------------------------
+// S30. A one-time operator pass for a site missing scheduled runs. A status request never
+// takes the slot. Neither endpoint marks the processor or scheduled trigger as alive.
+const MANUAL_INTERVAL_MS = 5 * 60_000;
+const RECENT_CRON_S = 600;
+
+async function maintenanceStatus(env: ApiEnv, now: number) {
+  const row = await env.DB.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM captures WHERE status IN (${ACTIVE_SQL}) AND updated_at<?1) AS stale_leases,
+      (SELECT COUNT(*) FROM captures WHERE status='deleting' AND (gc_pending>0 OR updated_at<?2)) AS due_deletions,
+      (SELECT COUNT(*) FROM captures WHERE status IN ('ready','failed') AND gc_pending BETWEEN 1 AND ?3) AS due_collections,
+      (SELECT COUNT(*) FROM captures WHERE status IN ('ready','failed') AND gc_pending>?3) AS gc_gave_up,
+      (SELECT last_seen FROM worker_health WHERE id='cron') AS scheduled,
+      (SELECT last_seen FROM worker_health WHERE id='manual_started') AS started,
+      (SELECT last_seen FROM worker_health WHERE id='manual_completed') AS completed`)
+    .bind(now - LEASE_TTL_MS, now - PURGE_GRACE_MS, GC_MAX_FAILURES)
+    .first<{ stale_leases: number; due_deletions: number; due_collections: number; gc_gave_up: number;
+      scheduled: number | null; started: number | null; completed: number | null }>();
+  if (!row) fail("Maintenance status unavailable.", 503);
+  // Test the binding without fetching media, returning object names or scanning the bucket.
+  await env.BUCKET.list({ limit: 1 });
+  return json({
+    stale_leases: row.stale_leases, due_deletions: row.due_deletions, due_collections: row.due_collections, gc_gave_up: row.gc_gave_up,
+    cron_run_age_s: ageSeconds(row.scheduled, now),
+    manual_started_age_s: ageSeconds(row.started, now), manual_completed_age_s: ageSeconds(row.completed, now),
+  });
+}
+
+async function manualCleanup(env: ApiEnv, now: number) {
+  // Exclude recent cron activity and competing operators atomically across all isolates.
+  // A failed pass keeps its slot so a retry storm cannot run unbounded storage work.
+  // Match the smoke check's integer age of at most 600 s, including the last fractional second.
+  const recent = now - (RECENT_CRON_S + 1) * 1000;
+  const slot = await env.DB.prepare(`
+    INSERT INTO worker_health (id,last_seen)
+    SELECT 'manual_started', ?1
+    WHERE NOT EXISTS (SELECT 1 FROM worker_health WHERE id='cron' AND last_seen>?2)
+    ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen WHERE worker_health.last_seen<=?3`)
+    .bind(now, recent, now - MANUAL_INTERVAL_MS).run();
+  if (!slot.meta.changes) {
+    const cron = await env.DB.prepare("SELECT 1 FROM worker_health WHERE id='cron' AND last_seen>?").bind(recent).first();
+    if (cron) fail("Scheduled maintenance is current.", 409);
+    fail("Manual maintenance ran recently.", 429);
+  }
+  const expired = await sweepStaleLeases(env.DB, now);
+  const receipt = await cleanupPass(env);
+  if (!receipt) fail("Maintenance was incomplete.", 503);
+  // A slow pass cannot mark a newer pass complete.
+  const done = await env.DB.prepare(`
+    INSERT INTO worker_health (id,last_seen)
+    SELECT 'manual_completed', ?1 WHERE EXISTS (SELECT 1 FROM worker_health WHERE id='manual_started' AND last_seen=?2)
+    ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen`).bind(Date.now(), now).run();
+  if (!done.meta.changes) fail("Maintenance completion could not be confirmed.", 503);
+  return json({ expired_leases: expired, ...receipt });
+}
+
+async function handleMaintenance(request: Request, url: URL, env: ApiEnv) {
+  const secret = env.MAINTENANCE_TOKEN;
+  if (!secret || !/^[0-9a-f]{64}$/.test(secret) || secret === env.WORKER_TOKEN) fail("Not found.", 404);
+  const supplied = request.headers.get("authorization")?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+  if (!supplied || !await matchesToken(supplied, secret)) fail("Unauthorized operator.", 401);
+  const read = request.method === "GET" && url.pathname === "/api/maintenance/status";
+  const run = request.method === "POST" && url.pathname === "/api/maintenance/run";
+  if (!read && !run) fail("Not found.", 404);
+  if (url.search || (run && request.headers.get("x-spatial-maintenance") !== "run")) fail("Invalid maintenance request.");
+  if (request.body) {
+    try { await boundedBody(request, 0); } catch { fail("Maintenance accepts no input."); }
+  }
+  if (!env.DB || !env.BUCKET) fail("Maintenance storage unavailable.", 503);
+  try {
+    return read ? await maintenanceStatus(env, Date.now()) : await manualCleanup(env, Date.now());
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    console.error("Maintenance storage operation failed.");
+    fail("Maintenance could not be confirmed.", 503);
+  }
+}
+
 /**
  * S18a: with `revalidate`, the response carries the object's ETag and answers that request's
  * If-None-Match with a bodiless 304, so a `no-cache` response is cheap to reuse. (No Last-Modified is
@@ -801,6 +894,7 @@ export async function handleApi(request: Request, env: ApiEnv): Promise<Response
       if (origin && origin !== url.origin) fail("Cross-origin requests are not allowed.", 403);
       if (request.headers.get("sec-fetch-site") === "cross-site") fail("Cross-site request rejected.", 403);
     }
+    if (path[1] === "maintenance") return await handleMaintenance(request, url, env);
     let owner = request.headers.get("oai-authenticated-user-email");
     if (!owner && env.LOCAL_DEV === "true" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) owner = "local-developer";
     if (isWorker) await verifyWorker(request, env);
