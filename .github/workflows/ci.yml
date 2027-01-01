@@ -26,7 +26,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install numpy Pillow
+      - run: python -m pip install numpy==2.5.5 Pillow==12.3.0
+      - name: Check GPS removal with an independent reader
+        run: |
+          if ! command -v exiftool >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libimage-exiftool-perl
+          fi
+          exiftool -ver
       - run: npm ci
       # Fails on any high or critical advisory in a production dependency (dev tools are not shipped).
       - run: npm audit --omit=dev --audit-level=high
@@ -76,6 +83,14 @@ jobs:
           python-version: "3.12"
       - name: Install worker test dependencies
         run: python -m pip install -r gpu-worker/requirements-mac.txt
+      - name: Enable real video decoding tests
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Byte-compile worker sources
         run: python -m py_compile gpu-worker/*.py scripts/verify-research.py
       - name: Run worker unit tests

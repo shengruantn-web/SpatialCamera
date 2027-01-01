@@ -27,7 +27,7 @@ These sources describe technical workflows. To establish demand, ask an evaluato
 | 1 | Dedicated deployment and trusted operator (S24), followed by M6 release checks (S25) | Each lab has separate gateway access, storage, database and processor secret. Contributors see who can process their inputs. Deployment checks cover isolation, owner access, fair starts and the gateway. A known hardware configuration processes a real authorized scene through that URL. [ADR-0011](../adr/0011-single-operator-lab-deployments.md) · [Deployment guide](../DEPLOY.md) |
 | 2 | Owner capture report (S26) | Download the v1 JSON report from Studio and read it from the owner API. A ready photo capture, a failed capture, a video and a legacy PLY-only capture all satisfy the contract below. |
 | 3 | Registered photo and camera export (S27) | Load an exported real scene on a clean machine with the evaluator’s pinned COLMAP reader. It can resolve every registered camera and image, verify their hashes and reproject observations into the supplied image coordinates. Record command, tool version and result. |
-| 4 | Fixed evaluation batch on the declared hardware | Record the complete cohort including failures, the evaluator’s time on both workflows, cost per accepted capture, and a written accept/decline decision. |
+| 4 | [Fixed evaluation batch](pilot-review.md) on the declared hardware (S28) | Record the complete cohort including failures, the evaluator’s time on both workflows, cost per accepted capture, and a written accept/decline decision. |
 
 ### Owner capture report
 
@@ -61,6 +61,10 @@ The [reader](../../scripts/verify-research.py) reads only local paths. With all 
 The reader checks paths, sizes, hashes, image dimensions, camera and pose correspondence, and tracks. It projects observations using the manifest and compares those coordinates to pycolmap with an absolute tolerance of 0.0000001 pixels and relative tolerance of 0.000000000001. The reported residuals compare projections to **observed** pixels, which can differ because of measurement error. Agree a quality threshold with the evaluator before processing. Record the version, result and any changes required by the lab’s tool. [Local results](runs/2027-01-01-s27.md)
 
 Video export is deferred until selected frames can be mapped to source timestamps and the lab authorizes retaining them after the source video is deleted.
+
+### Prepare the evaluation batch
+
+Use the [offline worksheet](pilot-review.md) to record the hardware, backend and ten anonymous scene codes before processing. Save a fresh report for every finished attempt, including failures. Record actual worker time, staff time and storage cost. Review the first-attempt results and the separate evaluator decisions with the lab. A rejected delivery stays in the history even when a reshoot is accepted.
 
 ## Acceptance at the pilot site
 

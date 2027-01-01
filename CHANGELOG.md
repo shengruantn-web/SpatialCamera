@@ -2,6 +2,12 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.7.0 — 2027-01-01 — Offline pilot review (S28)
+
+- Declare ten scenes before processing and evaluate every first attempt, retry and reshoot. The [pilot worksheet](docs/plan/pilot-review.md) keeps missing measurements visible and computes costs only with sufficient evidence.
+- Run `npm run --silent pilot:review -- --help` to start. Reports stay on the operator’s computer. Text, JSON and printable HTML summaries omit capture IDs, filenames and evaluator notes.
+- This release adds local tooling. The site still requires migrations through 0010 and the S27-compatible Mac processor for registered photos. Actual lab acceptance, payment and repeat demand require independent evidence.
+
 ## 0.6.0 — 2027-01-01 — Registered photos and cameras (S27)
 
 - Choose **Include registered photos and cameras** for a new photo capture. The owner can download a private COLMAP ZIP alongside the matching PLY and use the [offline reader](docs/plan/lab-pilot.md#check-a-downloaded-package). Camera poses are estimates. Metric scale and alignment to the PLY remain unverified.

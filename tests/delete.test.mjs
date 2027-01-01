@@ -365,7 +365,11 @@ test('a rejected result PUT deletes its own object even when its attempt holds m
   const dir = `${capture.id}/attempts/${createHash('sha256').update(job.lease).digest('hex').slice(0, 32)}`;
   // 150 keys that sort before `result.*`: one 100-key page of the attempt is all strays.
   const bucket = await mf.getR2Bucket('BUCKET');
-  await Promise.all(Array.from({ length: 150 }, (_, i) => bucket.put(`${dir}/a${String(i).padStart(3, '0')}`, 'stray')));
+  // Bound setup traffic to the local R2 bridge, as in strays(). The race starts below.
+  for (let start = 0; start < 150; start += 50) {
+    await Promise.all(Array.from({ length: 50 }, (_, i) => bucket.put(`${dir}/a${String(start + i).padStart(3, '0')}`, 'stray')));
+  }
+  assert.equal((await listKeys(`${dir}/a`)).length, 150);
   const result = splat(6);
   const late = heldRequest(`worker/${capture.id}/result`, { authorization: `Bearer ${token}`, 'x-job-lease': job.lease }, result.length);
   late.send(result.subarray(0, result.length - 10));

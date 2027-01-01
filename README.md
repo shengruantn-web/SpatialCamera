@@ -37,6 +37,8 @@ The initial lab offering is a private capture and reconstruction pilot, with one
 
 The optional COLMAP package uses local reconstruction units. Its [import check](docs/plan/runs/2027-01-01-s27.md) covers a local Mac scene. A lab still needs to test its own tool, agree on rights and evaluate a representative batch. Metric scale and independent pose accuracy remain outside the [pilot scope](docs/plan/lab-pilot.md). See the [launch checklist](docs/LAUNCH.md) before inviting a lab or publishing a site.
 
+For a fixed ten-scene evaluation, use the [offline pilot worksheet](docs/plan/pilot-review.md). Run `npm run --silent pilot:review -- --help` from the repository with Node 22.13 or later. The review uses saved reports and your recorded costs, keeps failures in the denominator and produces a printable summary without uploading anything.
+
 ## Run a site or a processor
 
 - **Operators** host the site. [docs/DEPLOY.md](docs/DEPLOY.md) covers hosting, secrets, the sign-in gateway, database migrations and the checks after a deploy.
