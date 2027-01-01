@@ -31,6 +31,7 @@ yarn-error.log*
 .env*
 !.env.example
 .dev.vars
+.dev.vars.*
 *.tsbuildinfo
 __pycache__/
 test-results/
@@ -42,4 +43,8 @@ playwright-report/
 # typescript
 next-env.d.ts
 /dist/
+/.vinext/
 /.wrangler/
+/.local/
+# Brush (Burn) autotune cache, written to the worker's working directory
+/target/
