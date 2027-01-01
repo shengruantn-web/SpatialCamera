@@ -1,6 +1,6 @@
 {
   "name": "spatial-camera",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -18,6 +18,7 @@
     "takedown": "node scripts/takedown.mjs",
     "smoke:prod": "node scripts/smoke-prod.mjs",
     "smoke:private": "node scripts/smoke-prod.mjs --private",
+    "maintenance": "node scripts/maintenance.mjs",
     "pilot:review": "node scripts/pilot-review.mjs",
     "launch:check": "node scripts/check-launch.mjs",
     "typecheck": "tsc --noEmit",

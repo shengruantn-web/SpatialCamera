@@ -243,6 +243,8 @@ The Sites vinext starter produces a Cloudflare Worker. `.openai/hosting.json` de
 
 For an owner-private Sites deployment, run `npm run smoke:private -- https://your-site` with the processor token and service headers in the environment. This checks the private gateway, processor authentication, cleanup counts and a recent scheduled heartbeat. A missing heartbeat needs operator attention even when the queue is empty. [First private rollout](docs/plan/runs/2027-01-01-s29.md)
 
+If scheduled cleanup is missing, a trusted operator can inspect the backlog with `npm run maintenance -- --check https://your-site`. It requires a separate maintenance credential and leaves captures untouched. See the [one-pass procedure](docs/DEPLOY.md#one-operator-pass-when-scheduled-cleanup-is-missing) before taking a cleanup action.
+
 To deploy, follow [docs/DEPLOY.md](docs/DEPLOY.md): bindings and secrets, the gateway rules, migrations and the queue drain, D1 backup and rollback, starting the GPU worker, and `npm run smoke:prod <url>`, which checks a live site through its gateway (no forged identity gets in, the anonymous paths answer, the GPU worker's route is reachable, the cron ran in the last 10 minutes). Each cron run records itself, and `GET /api/worker/status` reports it.
 
 Cloudflare hosts the web app, metadata, and files; Gaussian-splat training runs on the separate CUDA host. Browser requests cannot choose worker commands or file paths. User-facing responses never include worker tokens or leases.

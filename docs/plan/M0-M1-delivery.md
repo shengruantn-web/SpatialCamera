@@ -95,6 +95,10 @@ These three shipments follow the [lab-pilot plan](lab-pilot.md). Keep the existi
 
 Verify the merged source, package contents, migration results and owner-only audience. Test the actual processor connection without claiming an existing capture. Keep private gateway checks separate from public sharing. Record any missing scheduled cleanup heartbeat and verify the operator can diagnose it. [Evidence](runs/2027-01-01-s29.md)
 
+## Operator recovery (S30)
+
+When the private deployment has no recent scheduled heartbeat, support a read-only backlog check and one explicit cleanup pass under a separate credential. Reuse deletion grace periods and storage budgets. Test cooldowns, simultaneous requests, partial failures and protection of published and queued inputs. Keep scheduling acceptance separate. [Rehearsal](runs/2027-01-01-s30.md)
+
 ## Outstanding hardware, deployment and public-launch evidence
 
 - CUDA/Nerfstudio validation and the S11 model run: no NVIDIA GPU on this machine. Needs a Linux GPU or RunPod access.
@@ -149,3 +153,4 @@ Verify the merged source, package contents, migration results and owner-only aud
 | 2027-01-01 | S27 | [0.6.0 evidence](runs/2027-01-01-s27.md). Reviewed commit `489144c` passed both CI runs. Fresh, checkpoint retry and mixed-orientation imports were checked on one Mac scene. An evaluator’s independent import remains open. |
 | 2027-01-01 | S28 | [Offline pilot rehearsal](runs/2027-01-01-s28.md). A ten-scene declaration, complete attempt history, measured costs and paired time feed private text, JSON and printable summaries. A real agreed batch and its commercial outcomes remain open. |
 | 2027-01-01 | S29 | [Private rollout](runs/2027-01-01-s29.md). Main and Sites version 2 match. Processor authentication verified after identifying the client. Scheduled maintenance remains unverified. |
+| 2027-01-01 | S30 | [One-time maintenance](runs/2027-01-01-s30.md). Isolated storage tests covered cleanup, admission limits and failure reporting. Scheduled operation remains a separate requirement. |

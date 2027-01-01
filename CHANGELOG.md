@@ -2,6 +2,13 @@
 
 All notable changes to Spatial Camera. Requirement IDs (R…, X…) refer to [docs/PRD.md](docs/PRD.md); shipments to [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md).
 
+## 0.8.0 — 2027-01-01 — Operator maintenance (S30)
+
+- When a scheduled run is missing, the trusted operator can [inspect the backlog](docs/DEPLOY.md#one-operator-pass-when-scheduled-cleanup-is-missing) and request one bounded cleanup pass. The optional `MAINTENANCE_TOKEN` is independent of processor access.
+- Each deployment accepts at most one operator start per five minutes. A current scheduled heartbeat blocks manual starts. Any failed storage phase withholds a clean completion record.
+- Manual runs leave both the processor indicator and scheduled heartbeat unchanged. Keep the scheduled cleanup check open until the host runs it. [Rehearsal](docs/plan/runs/2027-01-01-s30.md)
+- Existing migrations through 0010 suffice. Omit the maintenance secret to keep the feature disabled.
+
 ## 0.7.1 — 2027-01-01 — Private deployment checks (S29)
 
 - The processor identifies itself on API calls and streamed downloads. The hosted gateway now accepts the authenticated Python status check.
