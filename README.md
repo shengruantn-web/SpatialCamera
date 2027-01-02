@@ -4,6 +4,16 @@ Spatial Camera turns a set of photos, or one short video, into a 3D scene you ca
 
 The 3D scene is a *splat*, short for Gaussian splat: a cloud of small, soft, coloured points that together look like the place you photographed.
 
+**Status.** Version 0.8.1, a sandbox engineering release. It is not yet a hosted public service: the legal pages still hold owner placeholders and the repository has no licence file. [docs/LAUNCH.md](docs/LAUNCH.md) tracks what a lab pilot or public launch still needs, and [CHANGELOG.md](CHANGELOG.md) lists what each release changed.
+
+## Contents
+
+- For people making captures: [How to use it](#how-to-use-it), [What a capture needs](#what-a-capture-needs)
+- How the system fits together: [How it works](#how-it-works), [Hosting and architecture](#hosting-and-architecture)
+- For operators and labs: [Lab pilots](#lab-pilots), [Run a site or a processor](#run-a-site-or-a-processor), [GPU worker](#gpu-worker)
+- Feature reference: [What works](#what-works), [Capture preparation](#capture-preparation), [Camera capture](#camera-capture), [Video captures](#video-captures), [Sharing](#sharing), [Capture stats](#capture-stats), [Privacy, terms and notices](#privacy-terms-and-notices)
+- For developers: [Local development](#local-development), [Commands](#commands), [Configuration](#configuration), [Repository layout](#repository-layout), [Continuous integration](#continuous-integration), [Documentation](#documentation)
+
 ## How to use it
 
 1. Open the site. If it asks you to sign in, sign in. Your captures belong to your account.
@@ -30,6 +40,129 @@ The 3D scene is a *splat*, short for Gaussian splat: a cloud of small, soft, col
 - **Time.** It depends on the number of photos and on the processor. On an idle M1 Pro Mac, 64 photos took about 6 minutes to align and 17 minutes to build. Ask the site's operator what to expect from theirs.
 
 Location (GPS) is removed from JPEG photos in your browser before they upload. PNG photos and videos upload as they are. A video is deleted once its scene is ready, unless you tick **Keep the original video**.
+
+## How it works
+
+Three parts do the work. The **Studio** is the web page: it prepares and uploads your photos and later shows the scene. The **site** is a Cloudflare Worker that stores captures and hands out jobs. The **processor** is a separate GPU computer that pulls jobs from the site and builds the scene. The site never pushes work to a processor, so a processor can sit behind a firewall and connect whenever it is on.
+
+### From photos to a scene
+
+```mermaid
+flowchart TD
+    subgraph studio["Studio, in your browser"]
+        add["Add photos or one video"]
+        prep["Prepare photos in Web Workers<br/>HEIC to JPEG, remove location,<br/>warn about blur, duplicates and gaps"]
+        upload["Create the capture and upload<br/>photos 4 at a time, video in 8 MiB parts"]
+        submit["Submit: Create 3D splat"]
+        add --> prep --> upload --> submit
+    end
+
+    subgraph site["Site: Cloudflare Worker, D1 and R2"]
+        queue[("Job queue in D1<br/>accounts take turns")]
+        publish["Validate and publish<br/>the attempt's files together"]
+    end
+
+    subgraph processor["Processor: GPU worker"]
+        claim["Claim one job and get a lease"]
+        input["Download the photos,<br/>or pick up to 200 sharp video frames"]
+        preview["Optional quick preview<br/>Mac backend only"]
+        align["Align: work out where<br/>each photo was taken, COLMAP"]
+        train["Train the splat<br/>Splatfacto or Brush, 7000 steps"]
+        export["Export PLY, convert to SPZ<br/>and a coarse 50,000-splat LOD"]
+        send["Upload LOD, then SPZ, then PLY"]
+        claim --> input --> preview --> align --> train --> export --> send
+    end
+
+    subgraph result["Ready to explore"]
+        view["View in the Studio<br/>coarse LOD first, then the full SPZ"]
+        download["Download PLY, capture report<br/>or COLMAP package"]
+        share["Share link or embed<br/>read-only, revocable"]
+        vr["View in VR on a WebXR headset"]
+    end
+
+    submit --> queue
+    queue -- "processor polls every 10 s" --> claim
+    send --> publish
+    publish --> view
+    view --> download
+    view --> share
+    view --> vr
+    align -. "too few photos aligned" .-> failed["Failed, with a reason"]
+    train -. "error, or no heartbeat for 10 min" .-> failed
+    failed -. "Retry reconstruction" .-> queue
+```
+
+### Capture states
+
+Every capture is in exactly one state, and the progress you see comes only from these states. Nothing is estimated or faked ([ADR-0005](docs/adr/0005-never-fake-progress.md)).
+
+```mermaid
+stateDiagram-v2
+    [*] --> uploading: create capture
+    uploading --> queued: submit, once every file is uploaded
+    queued --> processing: a processor claims the job
+
+    state processing {
+        [*] --> previewing: claim with quick preview
+        [*] --> aligning: claim
+        previewing --> aligning
+        aligning --> training
+        training --> exporting
+    }
+
+    processing --> ready: PLY uploaded and accepted
+    processing --> failed: processor reports a failure, or sends no heartbeat for 10 minutes
+    failed --> queued: retry
+    ready --> [*]
+```
+
+You can delete a capture while it is `uploading`, `queued`, `ready` or `failed`. It disappears at once, its files are purged, and a hidden tombstone record stays for an hour so that late uploads are still refused. Delete is refused while a processor holds the capture. The full rules and invariants are in [the capture pipeline spec](docs/specs/capture-pipeline.md), §1 and §7.10.
+
+### One job, request by request
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Owner
+    participant Studio as Studio (browser)
+    participant Site as Site API (Cloudflare Worker)
+    participant Store as D1 and R2
+    participant Proc as Processor (GPU worker)
+
+    Owner->>Studio: Add photos and name the capture
+    Studio->>Studio: Convert HEIC, remove location, run checks
+    Studio->>Site: POST /api/captures with the manifest
+    Studio->>Site: PUT each photo
+    Site->>Store: Check and store each photo
+    Studio->>Site: POST submit
+    Site->>Store: Capture becomes queued
+
+    loop Every 10 s while idle
+        Proc->>Site: POST /api/worker/claim
+    end
+    Site-->>Proc: Job and lease
+    Proc->>Site: GET photos or the video
+
+    loop Every 25 s until the job ends
+        Proc->>Site: PATCH status as a heartbeat
+    end
+    Proc->>Proc: Align
+    Proc->>Site: PATCH status to training, with the alignment ratio
+    Proc->>Site: PUT checkpoint of the alignment
+    Proc->>Proc: Train, export, convert
+    Proc->>Site: PATCH status to exporting
+    Proc->>Site: PUT result.lod.spz, then result.spz
+    Proc->>Site: PUT result, the PLY
+    Site->>Store: Publish the attempt, capture becomes ready
+
+    Studio->>Site: GET capture, polling every 2 to 20 s
+    Site-->>Studio: ready
+    Studio->>Site: GET scene, coarse LOD first
+    Site-->>Studio: SPZ stream
+    Owner->>Studio: Explore, download or share
+```
+
+A processor that stops sending heartbeats loses its lease after 10 minutes, and the capture fails with a message so you can retry it. A retry on the same processor setup with the same input frames reuses the saved alignment and skips COLMAP. A cron run every 5 minutes expires stale leases, finishes deletions and removes files that unpublished attempts left behind. The endpoints are listed under [Worker contract](#worker-contract).
 
 ## Lab pilots
 
@@ -179,7 +312,62 @@ npm run build
 npm test
 ```
 
+To see a capture finish on your own machine, also run a processor. On an Apple Silicon Mac, follow [Apple Silicon (local)](#apple-silicon-local): `npm run setup:mac` once, then `npm run worker:mac` in a second terminal. Without a processor, uploads stay `queued`.
+
 API integration tests run in an isolated, temporary Miniflare environment. `npm test` also round-trips the worker's SPZ encoder through Spark's decoder; that test needs `python3` with numpy and is skipped without it. Browser tests run with `npm run test:browser` (Playwright; install its browser once with `npx playwright install chromium`, or set `PLAYWRIGHT_CHANNEL=chrome` to use an installed Chrome). They need `.dev.vars` with `LOCAL_DEV="true"` and start the development server themselves, reusing one you already run on port 3000; `PLAYWRIGHT_PORT=3116 npm run test:browser` starts a separate server on that port instead and fails if the port is taken. Before it starts the server, the suite runs `tests/browser/seed.mjs`, which puts a shared capture and its link into the local `.wrangler` state, so the share page specs need no GPU worker or token; run `node tests/browser/seed.mjs` once before a server you start yourself. `tests/browser/a11y.spec.ts` runs axe on the Studio, its guide and library, the share page, the embed, the error pages and the legal pages (the Studio and share page also at phone width), and fails on any serious or critical violation (spec §7.9). `tests/browser/share.spec.ts` checks the share page's title, preview tags, landmarks and heading order, and fails on any Content-Security-Policy violation except the `eval` that React's development build makes (spec §7.9). The tests never leave localhost: the sample scene is served from `tests/fixtures/sample-scene.spz`, the Google Fonts stylesheet is answered empty, and any other outside request fails the test. Their screenshots go to the ignored test-results directory. `UPDATE_SCREENSHOT=1 npm run test:browser` loads the real sample scene and fonts from the network and refreshes the canonical desktop preview, `public/screenshot.jpeg`. `REMOTE_SAMPLE=1 npx playwright test remote-sample` checks that the real sample scene from sparkjs.dev loads on the home page; the suite skips it otherwise, so CI never needs the network. CI runs the same suite in the `browser` job and uploads the Playwright report when it fails.
+
+## Commands
+
+Run these from the repository root.
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Applies pending migrations to the local D1, then starts the development server |
+| `npm run build` | Builds the Cloudflare Worker and static assets into `dist/` |
+| `npm run typecheck` | Type-checks with `tsc --noEmit` |
+| `npm run lint` | Runs ESLint |
+| `npm test` | Runs the Node tests in `tests/*.test.mjs`, including the API tests on Miniflare |
+| `npm run test:browser` | Runs the Playwright suite, including the axe accessibility checks |
+| `python3 -m unittest discover -s gpu-worker/tests` | Runs the processor's unit tests |
+| `npm run db:generate` | Writes a new migration to `drizzle/` after you edit `db/schema.ts` |
+| `npm run db:migrate:local` | Applies pending migrations to the local D1 without starting the server |
+| `npm run setup:mac` | Sets up the Mac processor: Python environment, pinned Brush, a worker token in `.dev.vars` |
+| `npm run worker:mac` | Starts the Mac processor against the local site |
+| `npm run notices` | Builds, then rewrites `public/third-party-notices.txt` |
+| `npm run notices:check` | Fails when the committed notices differ from what the last build shipped |
+| `npm run launch:check` | Offline preflight for a public launch: draft legal copy, placeholders, missing licence |
+| `npm run smoke:prod -- <url>` | Checks a live public site through its gateway |
+| `npm run smoke:private -- <url>` | Checks an owner-private deployment |
+| `npm run maintenance -- --check <url>` | Shows the cleanup backlog when the scheduled run is missing; changes nothing |
+| `npm run takedown -- <share URL or token>` | Revokes a reported share link |
+| `npm run --silent pilot:review -- --help` | Starts the offline ten-scene pilot review |
+
+## Configuration
+
+The site reads these from its runtime environment. Locally they live in `.dev.vars`, which Git ignores; `.env.example` lists the same keys.
+
+| Setting | Required | Purpose |
+| --- | --- | --- |
+| `WORKER_TOKEN` | To run a processor | Shared secret between the site and its processors, at least 32 characters. Never give it to capture users |
+| `MAINTENANCE_TOKEN` | No | Separate operator secret for the maintenance command, 64 lowercase hex characters. Leave it unset to keep that feature off, and keep it off processor machines |
+| `LOCAL_DEV` | Local only | `"true"` lets a localhost request act as a signed-in owner. Never set it on a hosted site |
+| `SHARE_RATE_LIMIT` | No | Public share requests per client IP per minute when the `SHARE_LIMITER` binding is absent. Default 120 |
+| `DB`, `BUCKET` | Yes | The D1 database and R2 bucket bindings, declared in `.openai/hosting.json` |
+| `SHARE_LIMITER` | No | Workers Rate Limiting binding for the share routes, declared in `vite.config.ts` |
+
+The processor reads these on its own machine.
+
+| Setting | Purpose |
+| --- | --- |
+| `SPATIAL_URL` or `--url` | The site to take jobs from. Must be `https://` unless it is this machine. Default `http://localhost:3000` |
+| `WORKER_TOKEN` | The same token the site holds. `--env-file` reads it from a file such as `.dev.vars` |
+| `SPATIAL_GATEWAY_HEADERS` or `--gateway-headers-file` | Extra request headers, as JSON, for a site behind a sign-in gateway |
+| `SPATIAL_COLMAP_THREADS` | Limits the CPU threads COLMAP uses on a Mac. Default: every core |
+| `--backend` | `nerfstudio` (the default, CUDA) or `brush` (Apple Silicon) |
+| `--iterations` | Training steps. Default 7000 |
+| `--preview fast` | Makes a quick preview first. `brush` backend only |
+
+`python3 gpu-worker/worker.py --help` lists every option.
 
 ## GPU worker
 
@@ -239,6 +427,47 @@ The prototype limits captures to 12–200 photos, 20 MB per image, 1 GB total, 9
 
 ## Hosting and architecture
 
+```mermaid
+flowchart LR
+    owner["Owner's browser<br/>Studio and viewer"]
+    visitor["Anyone with a share link<br/>share page or embed"]
+    gateway["Hosting gateway<br/>sign-in for owners,<br/>open for share and legal pages"]
+
+    subgraph cloudflare["Cloudflare"]
+        worker["Worker<br/>worker/index.ts"]
+        api["Owner and processor API<br/>worker/api.ts"]
+        sharing["Public share routes<br/>worker/share.ts"]
+        pages["Pages<br/>vinext app router, app/"]
+        d1[("D1<br/>captures, images, shares,<br/>turn order, heartbeats")]
+        r2[("R2<br/>photos, videos, results,<br/>previews, checkpoints")]
+        cron["Cron Trigger<br/>every 5 minutes"]
+    end
+
+    processor["Processor<br/>gpu-worker/worker.py<br/>Nerfstudio on CUDA, or pycolmap and Brush on a Mac"]
+
+    owner --> gateway
+    visitor --> gateway
+    gateway --> worker
+    worker --> api
+    worker --> sharing
+    worker --> pages
+    api --> d1
+    api --> r2
+    sharing --> d1
+    sharing --> r2
+    cron -- "expire leases, finish deletions,<br/>collect unpublished files" --> api
+    processor -- "pulls jobs with the worker token and a lease" --> gateway
+```
+
+| Layer | Built with |
+| --- | --- |
+| Web app | React 19 and the Next.js app router, built by [vinext](https://www.npmjs.com/package/vinext) on Vite, styled with Tailwind CSS 4 |
+| Viewer | [Spark](https://sparkjs.dev/docs/) 2 on Three.js, with WebXR for View in VR |
+| Server | One Cloudflare Worker: D1 through Drizzle ORM for records and the job queue, R2 for files, a Cron Trigger for cleanup |
+| Photo preparation | Web Workers in the browser; libheif-js (WASM) decodes HEIC where the browser cannot |
+| Processor | Python. On CUDA: Nerfstudio (COLMAP, Splatfacto). On Apple Silicon: Python 3.12+, pycolmap and Brush v0.3.0. FFmpeg for video |
+| Tests | Node's test runner with Miniflare, Playwright with axe, Python `unittest` |
+
 The Sites vinext starter produces a Cloudflare Worker. `.openai/hosting.json` declares DB (D1) and BUCKET (R2). `worker/api.ts` handles capture and worker routes; the remainder goes through vinext. The schema comes only from the Drizzle migrations in `drizzle/` (edit `db/schema.ts`, then `npm run db:generate`). The build packages them for the host, and the API never runs DDL. Locally, `npm run dev` applies them first through its `predev` hook (idempotent, and it creates `.wrangler/` on a fresh checkout); `npm run db:migrate:local` runs the same step by itself. The Worker also exports a `scheduled` handler for the 5-minute Cron Trigger (stale leases, finishing capture deletions, then attempt garbage collection), configured in `vite.config.ts`.
 
 For an owner-private Sites deployment, run `npm run smoke:private -- https://your-site` with the processor token and service headers in the environment. This checks the private gateway, processor authentication, cleanup counts and a recent scheduled heartbeat. A missing heartbeat needs operator attention even when the queue is empty. [First private rollout](docs/plan/runs/2027-01-01-s29.md)
@@ -249,4 +478,68 @@ To deploy, follow [docs/DEPLOY.md](docs/DEPLOY.md): bindings and secrets, the ga
 
 Cloudflare hosts the web app, metadata, and files; Gaussian-splat training runs on the separate CUDA host. Browser requests cannot choose worker commands or file paths. User-facing responses never include worker tokens or leases.
 
-Sources: [Spark](https://sparkjs.dev/docs/), [Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html). The remotely loaded butterfly is Spark's documented viewer sample.
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `app/` | Pages: the Studio (`page.tsx`), the share page and embed (`s/[token]/`), Privacy and Terms, error pages, and the stylesheets |
+| `components/` | React components: `Studio.tsx`, `SplatViewer.tsx`, `SharePanel.tsx`, `CameraCapture.tsx`, `VideoUpload.tsx`, `CaptureStats.tsx`, `CaptureReport.tsx` and their hooks |
+| `lib/` | Browser-side logic that is tested in Node: upload client, scene loading, viewer keys and VR, validation limits, metrics |
+| `lib/capture-prep/` | Photo preparation: HEIC conversion, location removal, EXIF, blur, duplicate and overlap checks, and the Web Worker pool |
+| `lib/camera/` | The guided phone camera |
+| `worker/` | The Cloudflare Worker: entry point (`index.ts`), owner and processor API (`api.ts`), share routes (`share.ts`), metrics, COLMAP package checks (`research.ts`), download names, framing headers |
+| `db/` | The Drizzle schema (`schema.ts`) and the local migration runner |
+| `drizzle/` | Generated SQL migrations, the only source of the database schema |
+| `gpu-worker/` | The processor: job runner (`worker.py`), Mac alignment (`mac_pipeline.py`), video frame selection, SPZ encoder, alignment checkpoints, COLMAP package export, Mac setup, and its tests |
+| `scripts/` | Operator tools: smoke checks, maintenance, takedown, launch preflight, pilot review, third-party notices, the offline COLMAP package reader |
+| `tests/` | Node tests (`*.test.mjs`), Playwright specs (`browser/`) and fixtures |
+| `build/` | Vite plugins for the Sites host and for recording shipped packages |
+| `docs/` | Product requirements, specs, decision records, plans, run records and runbooks |
+| `public/` | Static files, including the third-party notices |
+| `.github/workflows/ci.yml` | The CI pipeline |
+
+## Continuous integration
+
+Every push and pull request runs three jobs (`.github/workflows/ci.yml`).
+
+```mermaid
+flowchart TB
+    push["Push or pull request"] --> web
+    push --> browser
+    push --> gpu
+
+    subgraph web["web"]
+        w1["npm ci"] --> w2["npm audit, production dependencies"] --> w3["typecheck and lint"] --> w4["npm test"] --> w5["build"] --> w6["notices:check"]
+    end
+
+    subgraph browser["browser"]
+        b1["npm ci"] --> b2["Install Chromium"] --> b3["Playwright suite against the dev server"] --> b4["Upload the report if it fails"]
+    end
+
+    subgraph gpu["worker"]
+        g1["Install pinned Python dependencies and FFmpeg"] --> g2["Byte-compile the sources"] --> g3["Processor unit tests"]
+    end
+```
+
+CI does no reconstruction: training a scene needs a GPU, so end-to-end runs are recorded by hand in [docs/plan/runs/](docs/plan/runs/).
+
+## Documentation
+
+| Document | Read it for |
+| --- | --- |
+| [docs/PRD.md](docs/PRD.md) | Product requirements and the success targets |
+| [docs/specs/capture-pipeline.md](docs/specs/capture-pipeline.md) | The capture state machine, the owner and processor APIs, storage, concurrency and client-side preparation |
+| [docs/specs/pilot-review.md](docs/specs/pilot-review.md) | The offline pilot review's inputs and calculations |
+| [docs/adr/](docs/adr/README.md) | Architecture decision records 0001 to 0011 |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | Deploying a site: bindings, secrets, gateway rules, migrations, backup, rollback |
+| [docs/WORKER.md](docs/WORKER.md) | Setting up a processor on a Mac or a Linux GPU host |
+| [docs/LAUNCH.md](docs/LAUNCH.md) | What a sandbox, a lab pilot and a public launch each need before they open |
+| [docs/plan/M0-M1-delivery.md](docs/plan/M0-M1-delivery.md) | The delivery plan, shipment by shipment |
+| [docs/plan/lab-pilot.md](docs/plan/lab-pilot.md) | Lab pilot scope and how to check a downloaded COLMAP package |
+| [docs/plan/pilot-review.md](docs/plan/pilot-review.md) | The ten-scene pilot worksheet |
+| [docs/plan/runs/](docs/plan/runs/) | Measured runs and rollout evidence |
+| [CHANGELOG.md](CHANGELOG.md) | Changes by release |
+
+## Sources
+
+[Spark](https://sparkjs.dev/docs/), [Splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html). The remotely loaded butterfly is Spark's documented viewer sample.
